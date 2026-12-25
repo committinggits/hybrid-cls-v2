@@ -161,6 +161,132 @@ def _measure_cache_obj_bytes(obj: Any) -> int:
     return total
 
 
+def _has_extra_recurrent_states(cache_obj: Any) -> bool:
+    """Return True if a cache object carries extra recurrent/conv/SSM tensor states."""
+    recurrent_attrs = (
+        "conv_states",
+        "recurrent_states",
+        "ssm_states",
+        "linear_attn_states",
+        "deltanet_states",
+        "conv_cache",
+        "recurrent_cache",
+        "state_cache",
+    )
+    for attr in recurrent_attrs:
+        val = getattr(cache_obj, attr, None)
+        if val is None:
+            continue
+        if isinstance(val, torch.Tensor):
+            return True
+        if isinstance(val, (list, tuple)) and any(isinstance(x, torch.Tensor) for x in val):
+            return True
+        if isinstance(val, dict) and any(isinstance(x, torch.Tensor) for x in val.values()):
+            return True
+
+    allowed = {"key_cache", "value_cache", "layers"}
+    if hasattr(cache_obj, "__dict__"):
+        for k, v in cache_obj.__dict__.items():
+            if k in allowed:
+                continue
+            if isinstance(v, torch.Tensor):
+                return True
+            if isinstance(v, (list, tuple)) and any(isinstance(x, torch.Tensor) for x in v):
+                return True
+            if isinstance(v, dict) and any(isinstance(x, torch.Tensor) for x in v.values()):
+                return True
+    return False
+
+
+def _extract_hf_dynamic_cache_kv(past_kv: Any) -> Optional[List[Tuple[torch.Tensor, torch.Tensor]]]:
+    """Extract (K, V) tensor pairs from a pure HuggingFace DynamicCache-like object, or None."""
+    if _has_extra_recurrent_states(past_kv):
+        return None
+
+    # Format 1: HF 4.x DynamicCache (.key_cache / .value_cache lists of tensors)
+    k_cache = getattr(past_kv, "key_cache", None)
+    v_cache = getattr(past_kv, "value_cache", None)
+    if (
+        isinstance(k_cache, list)
+        and isinstance(v_cache, list)
+        and len(k_cache) > 0
+        and len(k_cache) == len(v_cache)
+        and all(
+            isinstance(k, torch.Tensor) and isinstance(v, torch.Tensor)
+            for k, v in zip(k_cache, v_cache)
+        )
+    ):
+        return list(zip(k_cache, v_cache))
+
+    # Format 2: HF 4.55+ / 5.x DynamicCache (.layers with .keys and .values tensors)
+    raw_layers = getattr(past_kv, "layers", None)
+    if isinstance(raw_layers, (list, tuple)) and len(raw_layers) > 0:
+        pairs: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        for lyr in raw_layers:
+            k = getattr(lyr, "keys", None)
+            v = getattr(lyr, "values", None)
+            if not (isinstance(k, torch.Tensor) and isinstance(v, torch.Tensor)):
+                return None
+            if hasattr(lyr, "__dict__"):
+                for attr_name, attr_val in lyr.__dict__.items():
+                    if attr_name not in ("keys", "values") and isinstance(attr_val, torch.Tensor):
+                        return None
+            pairs.append((k, v))
+        return pairs
+
+    return None
+
+
+def _can_reconstruct_hf_cache_cls(cache_cls: type) -> bool:
+    """Verify cache_cls can be instantiated cleanly during materialize_for_query()."""
+    if callable(getattr(cache_cls, "from_legacy_cache", None)):
+        return True
+    try:
+        cache_cls()
+        return True
+    except Exception:
+        return False
+
+
+def _rebuild_hf_dynamic_cache(
+    cache_cls: type,
+    kv_pairs: List[Tuple[torch.Tensor, torch.Tensor]],
+) -> Any:
+    """Reconstruct a fresh HuggingFace DynamicCache-like object from dequantized (K, V) pairs."""
+    from_legacy = getattr(cache_cls, "from_legacy_cache", None)
+    if callable(from_legacy):
+        try:
+            return from_legacy(tuple(kv_pairs))
+        except Exception:
+            pass
+
+    cache = cache_cls()
+    update_fn = getattr(cache, "update", None)
+    if callable(update_fn):
+        try:
+            for layer_idx, (k, v) in enumerate(kv_pairs):
+                update_fn(k, v, layer_idx)
+            return cache
+        except TypeError:
+            pass
+
+    if hasattr(cache, "key_cache") and hasattr(cache, "value_cache"):
+        cache.key_cache = [k for k, _ in kv_pairs]
+        cache.value_cache = [v for _, v in kv_pairs]
+        if hasattr(cache, "_seen_tokens") and kv_pairs:
+            cache._seen_tokens = int(kv_pairs[0][0].shape[-2])
+        return cache
+
+    if hasattr(cache, "layers"):
+        cache.layers = [
+            type("DynamicLayer", (), {"keys": k, "values": v})()
+            for (k, v) in kv_pairs
+        ]
+        return cache
+
+    return kv_pairs
+
+
 @dataclass
 class SessionKVCache:
     """Once-per-session quantized Hippocampus KV cache (immutable across queries!)."""
@@ -169,6 +295,7 @@ class SessionKVCache:
     raw_fallback_cache: Any  # Cloned HF Cache / HybridCache snapshot (deep-cloned per query)
     num_tokens: int
     bits: int
+    hf_cache_cls: Optional[type] = None
 
     def exact_bytes(self) -> int:
         if self.layers is not None:
@@ -184,13 +311,16 @@ class SessionKVCache:
     ) -> Any:
         """Return a fresh, query-isolated past_key_values structure without re-prefilling tokens."""
         if self.layers is not None:
-            return [
+            kv_pairs = [
                 (
                     dequantize_tensor_kv(k, device=device, dtype=dtype),
                     dequantize_tensor_kv(v, device=device, dtype=dtype),
                 )
                 for (k, v) in self.layers
             ]
+            if self.hf_cache_cls is not None:
+                return _rebuild_hf_dynamic_cache(self.hf_cache_cls, kv_pairs)
+            return kv_pairs
         if self.raw_fallback_cache is not None:
             return _clone_cache_obj(self.raw_fallback_cache, device=device)
         return None
@@ -221,7 +351,23 @@ def quantize_kv_cache(past_kv: Any, num_tokens: int, bits: int = 4) -> SessionKV
                 bits=bits,
             )
 
-    # HuggingFace Cache / HybridCache (e.g. Qwen4MoeDynamicCache with GQA + DeltaNet states):
+    # Pure HuggingFace DynamicCache-like object (no extra recurrent/conv states):
+    # quantize (K, V) tensors to INT4/INT8 and keep only the lightweight cache class reconstructor.
+    hf_kv_pairs = _extract_hf_dynamic_cache_kv(past_kv)
+    if hf_kv_pairs is not None and _can_reconstruct_hf_cache_cls(type(past_kv)):
+        q_layers = [
+            (quantize_tensor_kv(k, bits=bits), quantize_tensor_kv(v, bits=bits))
+            for (k, v) in hf_kv_pairs
+        ]
+        return SessionKVCache(
+            layers=q_layers,
+            raw_fallback_cache=None,
+            num_tokens=num_tokens,
+            bits=bits,
+            hf_cache_cls=type(past_kv),
+        )
+
+    # Hybrid / recurrent HuggingFace Cache (e.g. Qwen4MoeDynamicCache with GQA + DeltaNet states):
     # preserve exact Cache class & recurrent states via detached deep clone so queries never mutate it.
     return SessionKVCache(
         layers=None,
@@ -381,11 +527,27 @@ class HippocampusEpisodicStore:
         # Reserve recency tail (non-noise tokens from end)
         target_tail = max(16, min(token_cap // 3, int(round(token_cap * float(self.config.tail_fraction)))))
         tail_idx = non_noise_idx[-target_tail:]
-        tail_start = int(tail_idx[0].item())
-        episodic_budget = max(0, token_cap - int(tail_idx.numel()))
+        tail_len = int(tail_idx.numel())
+
+        # Pin Token-0 attention sink(s) at the start of the assembled Hippocampus buffer
+        pin_sink = max(0, int(getattr(self.config, "pin_sink_tokens", 1)))
+        pin_sink = min(
+            pin_sink,
+            4,
+            token_cap // 8,
+            max(0, non_noise_count - tail_len),
+            max(0, token_cap - tail_len - 1),
+        )
+        sink_idx = non_noise_idx[:pin_sink] if pin_sink > 0 else non_noise_idx[:0]
+        sink_len = int(sink_idx.numel())
+
+        # Deduct tail + pinned sink + separator before tail so assembled length never exceeds token_cap
+        episodic_budget = max(0, token_cap - tail_len - (sink_len + 1 if sink_len > 0 else 1))
 
         kept_mask = torch.zeros(L, dtype=torch.bool)
         kept_mask[tail_idx] = True
+        if sink_len > 0:
+            kept_mask[sink_idx] = True
 
         # Select highest-scoring non-overlapping spans from [0, tail_start)
         selected_spans: List[Tuple[int, int]] = []
@@ -393,6 +555,8 @@ class HippocampusEpisodicStore:
         used = torch.zeros(L, dtype=torch.bool)
         used[is_noise] = True
         used[tail_idx] = True
+        if sink_len > 0:
+            used[sink_idx] = True
         remaining = episodic_budget
 
         max_spans = max(1, int(self.config.max_episodic_spans))
@@ -418,7 +582,7 @@ class HippocampusEpisodicStore:
             if span_len < min_len:
                 continue
 
-            sep_cost = 1 if len(selected_spans) > 0 else 0
+            sep_cost = 1 if (len(selected_spans) > 0 or sink_len > 0) else 0
             needed = span_len + sep_cost
             if len(selected_spans) < max_spans and needed <= remaining:
                 selected_spans.append((s_tok, e_tok))
@@ -446,21 +610,29 @@ class HippocampusEpisodicStore:
             if added:
                 evicted_tracked += 1
 
-        # Assemble chronologically ordered spans + newline/separator + recency tail
+        # Assemble pinned sink + chronologically ordered spans + newline/separator + recency tail
         selected_spans.sort(key=lambda x: x[0])
         sep_tok = torch.tensor([10 if vocab_size <= 256 else 0], dtype=tok_dtype)
         out_chunks: List[torch.Tensor] = []
-        for idx_s, (a, b) in enumerate(selected_spans):
-            if idx_s > 0:
+        last_tok_end: Optional[int] = None
+        if sink_len > 0:
+            out_chunks.append(toks_1d[sink_idx].to(dtype=tok_dtype))
+            last_tok_end = int(sink_idx[-1].item()) + 1
+        for (a, b) in selected_spans:
+            if out_chunks and (last_tok_end is None or a != last_tok_end):
                 out_chunks.append(sep_tok)
             out_chunks.append(toks_1d[a:b].to(dtype=tok_dtype))
-        if out_chunks:
+            last_tok_end = b
+        if out_chunks and (last_tok_end is None or int(tail_idx[0].item()) != last_tok_end):
             out_chunks.append(sep_tok)
         out_chunks.append(toks_1d[tail_idx].to(dtype=tok_dtype))
 
         assembled = torch.cat(out_chunks, dim=0)
         if int(assembled.numel()) > token_cap:
-            assembled = assembled[-token_cap:]
+            if sink_len > 0 and token_cap > sink_len:
+                assembled = torch.cat([assembled[:sink_len], assembled[-(token_cap - sink_len) :]], dim=0)
+            else:
+                assembled = assembled[-token_cap:]
         valid_len = int(assembled.numel())
         buf[:valid_len] = assembled
 
@@ -570,7 +742,8 @@ class HippocampusEpisodicStore:
             else:
                 combined = base_toks[:token_cap]
         else:
-            # Critical commit: keep base episodic anchors + new critical diff spans within token_cap!
+            # Critical commit: keep base episodic anchors (including pinned sink at start)
+            # + new critical diff spans within token_cap!
             max_diff_keep = min(n_diff, max(32, token_cap // 2))
             diff_slice = diff_toks[:max_diff_keep]
             avail_base = max(0, token_cap - int(diff_slice.numel()) - 1)
@@ -579,6 +752,15 @@ class HippocampusEpisodicStore:
                 combined = torch.cat([base_slice, sep_tok, diff_slice], dim=0)
             else:
                 combined = diff_slice[:token_cap]
+            dropped_base = n_base - int(base_slice.numel())
+            if dropped_base > 0:
+                merged_spill.add_evicted_symbol(
+                    f"base_truncated@{dropped_base}",
+                    excess_bits=min(
+                        float(self.config.excess_bits_spill_threshold),
+                        float(dropped_base) * 0.5,
+                    ),
+                )
             if n_diff > max_diff_keep:
                 merged_spill.add_evicted_symbol(
                     f"diff_overflow@{n_diff}",

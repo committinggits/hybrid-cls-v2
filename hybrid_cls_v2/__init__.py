@@ -15,6 +15,17 @@ Public API exports:
 """
 
 from .config import CLSV2Config, DEFAULT_LORA_TARGETS
+from .crystallized import (
+    CrystallizedAttentionLayerState,
+    CrystallizedConfig,
+    CrystallizedModelState,
+    FixedStateCarrier,
+    HeadSharpnessReport,
+    PinnedSinkWardArchive,
+    classify_head_sharpness,
+    crystallize_model_prefill,
+    crystallize_model_query,
+)
 from .engine import (
     CLSV2Engine,
     CLSV2QueryResult,
@@ -40,6 +51,7 @@ from .neocortex import (
     discover_lora_targets,
     enforce_fp32_routers,
     plan_neocortex_budget,
+    resolve_adapter_modules,
     verify_fp32_routers,
 )
 from .router import (
@@ -74,12 +86,21 @@ from .spill_boundary import (
 IntrinsicSalienceConfig = SemanticSalienceConfig
 IntrinsicSalienceProfile = TokenSalienceSignals
 
-__version__ = "1.1.0"
+__version__ = "1.3.0"
 
 __all__ = [
     "__version__",
     "DEFAULT_LORA_TARGETS",
     "CLSV2Config",
+    "CrystallizedConfig",
+    "HeadSharpnessReport",
+    "classify_head_sharpness",
+    "FixedStateCarrier",
+    "PinnedSinkWardArchive",
+    "CrystallizedAttentionLayerState",
+    "CrystallizedModelState",
+    "crystallize_model_prefill",
+    "crystallize_model_query",
     "AmbientSurprisalRouter",
     "DocumentSalienceExtractor",
     "SiteTableExtractor",
@@ -102,6 +123,7 @@ __all__ = [
     "NeocortexBudgetPlan",
     "discover_lora_targets",
     "plan_neocortex_budget",
+    "resolve_adapter_modules",
     "AmortizedHypernetInit",
     "NeocortexFastWeights",
     "PackedNeocortex",

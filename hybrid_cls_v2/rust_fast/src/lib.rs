@@ -42,18 +42,101 @@ pub struct WholeSymbolBloom {
     saturated_fuse: bool,
 }
 
-fn fnv1a_64(bytes: &[u8], seed: u64) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325u64 ^ seed;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3u64);
+const BLAKE2B_IV: [u64; 8] = [
+    0x6a09e667f3bcc908,
+    0xbb67ae8584caa73b,
+    0x3c6ef372fe94f82b,
+    0xa54ff53a5f1d36f1,
+    0x510e527fade682d1,
+    0x9b05688c2b3e6c1f,
+    0x1f83d9abfb41bd6b,
+    0x5be0cd19137e2179,
+];
+
+const BLAKE2B_SIGMA: [[usize; 16]; 10] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+];
+
+#[inline]
+fn blake2b_g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+    v[d] = (v[d] ^ v[a]).rotate_right(32);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(24);
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+    v[d] = (v[d] ^ v[a]).rotate_right(16);
+    v[c] = v[c].wrapping_add(v[d]);
+    v[b] = (v[b] ^ v[c]).rotate_right(63);
+}
+
+fn blake2b_compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, is_last: bool) {
+    let mut m = [0u64; 16];
+    for (i, chunk) in block.chunks_exact(8).enumerate() {
+        m[i] = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
     }
-    // SplitMix64 finalizer for uniform avalanche
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58476d1ce4e5b9u64);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d049bb133111ebu64);
-    h ^ (h >> 31)
+
+    let mut v = [0u64; 16];
+    v[..8].copy_from_slice(h);
+    v[8..].copy_from_slice(&BLAKE2B_IV);
+    v[12] ^= t as u64;
+    v[13] ^= (t >> 64) as u64;
+    if is_last {
+        v[14] = !v[14];
+    }
+
+    for r in 0..12 {
+        let s = &BLAKE2B_SIGMA[r % 10];
+        blake2b_g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+        blake2b_g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+        blake2b_g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+        blake2b_g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+
+        blake2b_g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+        blake2b_g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+        blake2b_g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+        blake2b_g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+    }
+
+    for i in 0..8 {
+        h[i] ^= v[i] ^ v[i + 8];
+    }
+}
+
+/// Pure-`std` RFC 7693 unkeyed BLAKE2b with 16-byte (128-bit) digest.
+/// Matches Python's `hashlib.blake2b(input, digest_size=16).digest()` bit-for-bit.
+pub fn blake2b_16(input: &[u8]) -> [u8; 16] {
+    let mut h = BLAKE2B_IV;
+    // Parameter block word 0: fanout=1, depth=1, key_len=0, digest_len=16
+    h[0] ^= 0x0101_0010u64;
+
+    let mut offset = 0usize;
+    while offset + 128 < input.len() {
+        let mut block = [0u8; 128];
+        block.copy_from_slice(&input[offset..offset + 128]);
+        offset += 128;
+        blake2b_compress(&mut h, &block, offset as u128, false);
+    }
+
+    let mut final_block = [0u8; 128];
+    let rem = &input[offset..];
+    final_block[..rem.len()].copy_from_slice(rem);
+    blake2b_compress(&mut h, &final_block, input.len() as u128, true);
+
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&h[0].to_le_bytes());
+    out[8..].copy_from_slice(&h[1].to_le_bytes());
+    out
 }
 
 fn normalize_symbol(sym: &str) -> String {
@@ -82,16 +165,94 @@ impl WholeSymbolBloom {
         self.noise_shed_ratio = ratio.clamp(0.0, 1.0);
     }
 
+    /// Borrow the raw Bloom bitmask bytes (little-endian bit order within each byte).
+    pub fn bits(&self) -> &[u8] {
+        &self.bits
+    }
+
+    /// Serialize fixed-size Bloom + stats payload matching Python `WholeSymbolSpillBoundary.to_bytes()`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(40 + self.bits.len());
+        out.extend_from_slice(&(self.bits.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.num_hashes as u32).to_le_bytes());
+        out.extend_from_slice(&self.saturation_threshold.to_le_bytes());
+        out.extend_from_slice(&self.excess_bits_threshold.to_le_bytes());
+        out.extend_from_slice(&self.noise_dominant_threshold.to_le_bytes());
+        out.extend_from_slice(&0.0f32.to_le_bytes());
+        out.extend_from_slice(&(self.evicted_symbol_count as f32).to_le_bytes());
+        out.extend_from_slice(&self.excess_dropped_bits.to_le_bytes());
+        out.extend_from_slice(&self.noise_shed_ratio.to_le_bytes());
+        let fuse_f32: f32 = if self.saturated_fuse { 1.0 } else { 0.0 };
+        out.extend_from_slice(&fuse_f32.to_le_bytes());
+        out.extend_from_slice(&self.bits);
+        out
+    }
+
+    /// Deserialize a payload produced by `to_bytes()` or Python `WholeSymbolSpillBoundary.to_bytes()`.
+    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        if data.len() < 40 {
+            return Err("Truncated WholeSymbolBloom payload".to_string());
+        }
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+        };
+        let read_f32 = |off: usize| -> f32 {
+            f32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+        };
+
+        let bloom_bytes = read_u32(0) as usize;
+        let num_hashes = read_u32(4) as usize;
+        let saturation_threshold = read_f32(8);
+        let excess_bits_threshold = read_f32(12);
+        let noise_dominant_threshold = read_f32(16);
+        let evicted_symbol_count = read_f32(24).round().max(0.0) as u32;
+        let excess_dropped_bits = read_f32(28);
+        let noise_shed_ratio = read_f32(32);
+        let saturated_fuse = read_f32(36) >= 0.5;
+
+        if bloom_bytes < 64 {
+            return Err(format!("bloom_bytes must be >= 64, got {bloom_bytes}"));
+        }
+        if !(2..=8).contains(&num_hashes) {
+            return Err(format!("num_hashes must be in 2..=8, got {num_hashes}"));
+        }
+        if data.len() < 40 + bloom_bytes {
+            return Err("Truncated Bloom buffer in WholeSymbolBloom payload".to_string());
+        }
+
+        Ok(Self {
+            bits: data[40..40 + bloom_bytes].to_vec(),
+            num_bits: bloom_bytes * 8,
+            num_hashes,
+            saturation_threshold,
+            excess_bits_threshold,
+            noise_dominant_threshold,
+            evicted_symbol_count,
+            excess_dropped_bits,
+            noise_shed_ratio,
+            saturated_fuse,
+        })
+    }
+
     fn hash_positions(&self, norm: &str) -> Vec<usize> {
-        let raw = norm.as_bytes();
-        let h1 = fnv1a_64(raw, 0x9e3779b97f4a7c15u64);
-        let mut h2 = (fnv1a_64(raw, 0x517cc1b727220a95u64) | 1) % (self.num_bits as u64);
+        let digest = blake2b_16(norm.as_bytes());
+        let h1 = u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        let h2_raw = u64::from_le_bytes([
+            digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14],
+            digest[15],
+        ]);
+        let m = self.num_bits as u64;
+        let mut h2 = (h2_raw | 1) % m;
         if h2 == 0 {
             h2 = 1;
         }
-        let m = self.num_bits as u64;
+        let m128 = self.num_bits as u128;
+        let h1_128 = h1 as u128;
+        let h2_128 = h2 as u128;
         (0..self.num_hashes)
-            .map(|i| ((h1.wrapping_add((i as u64).wrapping_mul(h2))) % m) as usize)
+            .map(|i| ((h1_128 + (i as u128) * h2_128) % m128) as usize)
             .collect()
     }
 
@@ -119,7 +280,9 @@ impl WholeSymbolBloom {
 
     pub fn contains_symbol(&self, symbol: &str) -> bool {
         let norm = normalize_symbol(symbol);
-        if norm.is_empty() || self.evicted_symbol_count == 0 {
+        if norm.is_empty()
+            || (self.evicted_symbol_count == 0 && self.bits.iter().all(|&b| b == 0))
+        {
             return false;
         }
         self.hash_positions(&norm).into_iter().all(|p| self.get_bit(p))
@@ -340,5 +503,81 @@ mod tests {
         for i in 320..480 {
             assert!(mask[i], "Missed sustained noise at {i}");
         }
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn blake2b_16_matches_rfc7693_and_python_hashlib() {
+        // Cross-verified against Python `hashlib.blake2b(data, digest_size=16).hexdigest()`
+        assert_eq!(
+            to_hex(&blake2b_16(b"")),
+            "cae66941d9efbd404e4d88758ea67670"
+        );
+        assert_eq!(
+            to_hex(&blake2b_16(b"abc")),
+            "cf4ab791c62b8d2b2109c90275287816"
+        );
+        assert_eq!(
+            to_hex(&blake2b_16(&[b'x'; 128])),
+            "874acca82a22239ec64a3e70c3ae494e"
+        );
+        assert_eq!(
+            to_hex(&blake2b_16(&[b'a'; 200])),
+            "d63a46941ee0449fd1a7292005e08096"
+        );
+        assert_eq!(
+            to_hex(&blake2b_16(&[b'z'; 256])),
+            "3960886b0325740f56846a77bca2ce57"
+        );
+    }
+
+    #[test]
+    fn bloom_bitmask_and_serialization_match_python_bit_for_bit() {
+        let mut bloom = WholeSymbolBloom::new(128, 0.50, 4);
+        let long_sym = "a".repeat(200);
+        let syms = [
+            "EVICTED_SYM_001",
+            "  spaced   symbol  ",
+            "uuid-550e8400-e29b-41d4-a716-446655440000",
+            "def compute_attention_scores(q, k, v)",
+            long_sym.as_str(),
+        ];
+        for s in syms {
+            assert!(bloom.add_evicted_symbol(s, 12.5));
+        }
+
+        // Exact 128-byte bitmask from Python `WholeSymbolSpillBoundary(128, 0.50, 4)`
+        let expected_bloom_hex = concat!(
+            "1200000000000000000000000000001000000000000000000000000004000408",
+            "0000000000000000000000000000000000000000000000000001000000008000",
+            "0000400000000000000200000002000100000000808000000000400000000010",
+            "0024200000000000000000000000000000000000000800000000000000000000"
+        );
+        assert_eq!(to_hex(bloom.bits()), expected_bloom_hex);
+        assert_eq!(bloom.popcount(), 20);
+
+        // Exact 168-byte wire payload from Python `WholeSymbolSpillBoundary.to_bytes()`
+        let expected_to_bytes_hex = concat!(
+            "80000000040000000000003f00004042cdcc4c3f000000000000a04000007a42",
+            "0000000000000000",
+            "1200000000000000000000000000001000000000000000000000000004000408",
+            "0000000000000000000000000000000000000000000000000001000000008000",
+            "0000400000000000000200000002000100000000808000000000400000000010",
+            "0024200000000000000000000000000000000000000800000000000000000000"
+        );
+        let serialized = bloom.to_bytes();
+        assert_eq!(to_hex(&serialized), expected_to_bytes_hex);
+
+        // Round-trip via from_bytes()
+        let restored = WholeSymbolBloom::from_bytes(&serialized).expect("from_bytes failed");
+        assert_eq!(restored.bits(), bloom.bits());
+        assert_eq!(restored.to_bytes(), serialized);
+        for s in syms {
+            assert!(restored.contains_symbol(s));
+        }
+        assert!(!restored.contains_symbol("NEVER_INSERTED_SYMBOL"));
     }
 }

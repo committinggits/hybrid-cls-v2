@@ -51,10 +51,22 @@ class CLSV2Config:
     ttt_lr: float = 3e-3
     ttt_weight_decay: float = 1e-2
     ttt_grad_clip: float = 1.0
+    ttt_ref_chunks: float = 4.0
+    ttt_trust_region_max_norm: float = 0.15
+    ttt_habituation_skip_nll: float = 0.35
+    ttt_habituation_tok_nll: float = 0.55
+    ttt_habituation_min_novelty: float = 0.08
     lora_alpha: float = 1.0
     max_lora_rank: int = 32
     neocortex_dtype: str = "int8"
     use_hypernet_init: bool = True
+
+    # Attention sink & Crystallized Attention parameters
+    pin_sink_tokens: int = 1
+    attention_mode: str = "cls_v2"  # "cls_v2" | "crystallized" | "hybrid_crystallized"
+    crystallized_frontier_tokens: int = 128
+    crystallized_ward_atoms: int = 128
+    crystallized_sharpness_threshold: float = 0.35
 
     # Hippocampus episodic & spill boundary parameters
     tail_fraction: float = 0.20
@@ -92,6 +104,44 @@ class CLSV2Config:
             raise ValueError(f"window_span_bytes must be >= 4, got {self.window_span_bytes}")
         if self.ttt_steps < 0:
             raise ValueError(f"ttt_steps must be >= 0, got {self.ttt_steps}")
+        if self.ttt_ref_chunks <= 0.0:
+            raise ValueError(f"ttt_ref_chunks must be > 0, got {self.ttt_ref_chunks}")
+        if self.ttt_trust_region_max_norm < 0.0:
+            raise ValueError(
+                f"ttt_trust_region_max_norm must be >= 0, got {self.ttt_trust_region_max_norm}"
+            )
+        if self.ttt_habituation_skip_nll < 0.0:
+            raise ValueError(
+                f"ttt_habituation_skip_nll must be >= 0, got {self.ttt_habituation_skip_nll}"
+            )
+        if self.ttt_habituation_tok_nll < 0.0:
+            raise ValueError(
+                f"ttt_habituation_tok_nll must be >= 0, got {self.ttt_habituation_tok_nll}"
+            )
+        if not (0.0 <= self.ttt_habituation_min_novelty <= 1.0):
+            raise ValueError(
+                f"ttt_habituation_min_novelty must be in [0, 1], got {self.ttt_habituation_min_novelty}"
+            )
+        if self.pin_sink_tokens < 0:
+            raise ValueError(f"pin_sink_tokens must be >= 0, got {self.pin_sink_tokens}")
+        if self.attention_mode not in ("cls_v2", "crystallized", "hybrid_crystallized"):
+            raise ValueError(
+                "attention_mode must be 'cls_v2', 'crystallized', or 'hybrid_crystallized', "
+                f"got {self.attention_mode!r}"
+            )
+        if self.crystallized_frontier_tokens < 8:
+            raise ValueError(
+                f"crystallized_frontier_tokens must be >= 8, got {self.crystallized_frontier_tokens}"
+            )
+        if self.crystallized_ward_atoms < 8:
+            raise ValueError(
+                f"crystallized_ward_atoms must be >= 8, got {self.crystallized_ward_atoms}"
+            )
+        if not (0.0 < self.crystallized_sharpness_threshold < 1.0):
+            raise ValueError(
+                "crystallized_sharpness_threshold must be in (0, 1), "
+                f"got {self.crystallized_sharpness_threshold}"
+            )
         if self.neocortex_dtype not in ("int8", "fp8"):
             raise ValueError(
                 f"neocortex_dtype must be 'int8' or 'fp8', got {self.neocortex_dtype!r}"

@@ -127,9 +127,23 @@ def model_forward(
         }
         if past_kv is not None:
             kwargs["past_key_values"] = past_kv
+            if pos_offset > 0:
+                kwargs["cache_position"] = torch.arange(
+                    pos_offset,
+                    pos_offset + int(input_ids.shape[1]),
+                    device=input_ids.device,
+                    dtype=torch.long,
+                )
         if return_hidden:
             kwargs["output_hidden_states"] = True
-        out = model(**kwargs)
+        try:
+            out = model(**kwargs)
+        except TypeError:
+            if "cache_position" in kwargs:
+                kwargs.pop("cache_position")
+                out = model(**kwargs)
+            else:
+                raise
         if hasattr(out, "logits"):
             logits = out.logits
             new_kv = getattr(out, "past_key_values", None)

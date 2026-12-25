@@ -1,0 +1,1644 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+"""Crystallized Attention: Fixed-State Carriers and Pinned-Sink Ward Archives.
+
+Inspired by Foss (2026), *"Crystallized Attention: Fixed-State Carriers and Exact
+Index Correction for the Full-Attention Heads of a 27B Hybrid Language Model"*.
+
+Provides strictly O(1) constant-memory, zero-gradient streaming compression for
+the full-attention heads of hybrid recurrent + attention language models (such as
+Qwen4-MoE / `Qwen4HybridMiniModel`):
+
+  1. `CrystallizedConfig`: Hyperparameters controlling frontier size `F`, Ward
+     atom capacity `R`, pinned sink tokens `S`, head sharpness threshold, carrier
+     decay, exact `log(count)` logit bias, and index correction.
+  2. `classify_head_sharpness` / `HeadSharpnessReport`: Per-head normalized
+     causal attention entropy and top-1 mass classifier separating sharp recall
+     heads from diffuse heads.
+  3. `FixedStateCarrier`: O(1) positive-feature associative state carrier for
+     diffuse heads, paired with exact pinned sink + recent frontier.
+  4. `PinnedSinkWardArchive`: O(1) pinned-sink + recent frontier + vectorized
+     Ward minimum-variance hierarchical merging archive with exact `log(count)`
+     logit bias and count-weighted mean position tracking for sharp recall heads.
+  5. `CrystallizedAttentionLayerState`, `CrystallizedModelState`, and
+     `crystallize_model_prefill`: End-to-end hybrid model streaming prefill with
+     zero gradient steps and strictly O(1) physical tensor memory.
+"""
+
+from __future__ import annotations
+
+import math
+import struct
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .model_compat import _apply_rope
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+
+def _deduplicated_tensor_bytes(tensors: Iterable[Optional[torch.Tensor]]) -> int:
+    """Return exact deduplicated physical byte footprint across tensors."""
+    seen_ptrs: set[int] = set()
+    total = 0
+    for t in tensors:
+        if t is None:
+            continue
+        storage = t.untyped_storage()
+        ptr = int(storage.data_ptr())
+        if ptr in seen_ptrs:
+            continue
+        seen_ptrs.add(ptr)
+        total += int(storage.nbytes())
+    return total
+
+
+def _normalize_kv_input(
+    k: torch.Tensor, v: torch.Tensor, expected_heads: int, expected_k_dim: int, expected_v_dim: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Normalize streaming KV inputs from [H, T, D] or [1, H, T, D] to [H, T, D]."""
+    if k.ndim == 4:
+        if k.shape[0] != 1 or v.shape[0] != 1:
+            raise ValueError(
+                f"Streaming crystallized state supports batch size 1, got k={tuple(k.shape)}, v={tuple(v.shape)}"
+            )
+        k = k.squeeze(0)
+        v = v.squeeze(0)
+    if k.ndim != 3 or v.ndim != 3:
+        raise ValueError(f"Expected 3D [H, T, D] or 4D [1, H, T, D] tensors, got k={tuple(k.shape)}, v={tuple(v.shape)}")
+    if k.shape[0] != expected_heads or v.shape[0] != expected_heads:
+        raise ValueError(f"Expected {expected_heads} heads, got k={k.shape[0]}, v={v.shape[0]}")
+    if k.shape[1] != v.shape[1]:
+        raise ValueError(f"Key/value sequence length mismatch: k={k.shape[1]}, v={v.shape[1]}")
+    if k.shape[2] != expected_k_dim or v.shape[2] != expected_v_dim:
+        raise ValueError(
+            f"Head dim mismatch: expected ({expected_k_dim}, {expected_v_dim}), got ({k.shape[2]}, {v.shape[2]})"
+        )
+    return k, v
+
+
+_DTYPE_TO_CODE: Dict[torch.dtype, int] = {
+    torch.float32: 0,
+    torch.float16: 1,
+    torch.bfloat16: 2,
+    torch.float64: 3,
+}
+_CODE_TO_DTYPE: Dict[int, torch.dtype] = {v: k for k, v in _DTYPE_TO_CODE.items()}
+
+
+def _tensor_to_raw_bytes(t: torch.Tensor) -> bytes:
+    """Serialize tensor payload as raw little-endian bytes (pickle-free, bf16-safe)."""
+    cpu_t = t.detach().cpu().contiguous()
+    if cpu_t.numel() == 0:
+        return b""
+    return cpu_t.view(torch.uint8).reshape(-1).numpy().tobytes()
+
+
+def _raw_bytes_to_tensor(
+    buf: memoryview, offset: int, shape: Tuple[int, ...], dtype: torch.dtype
+) -> Tuple[torch.Tensor, int]:
+    """Deserialize tensor payload from raw bytes buffer."""
+    numel = 1
+    for s in shape:
+        numel *= s
+    elem_size = torch.empty((), dtype=dtype).element_size()
+    nbytes = numel * elem_size
+    if nbytes == 0:
+        return torch.empty(shape, dtype=dtype), offset
+    chunk = bytes(buf[offset : offset + nbytes])
+    t = torch.frombuffer(bytearray(chunk), dtype=torch.uint8).view(dtype).reshape(shape).contiguous().clone()
+    return t, offset + nbytes
+
+
+# ---------------------------------------------------------------------------
+# 1. Configuration
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CrystallizedConfig:
+    """Configuration for Crystallized Attention (O(1) per-head compression)."""
+
+    frontier_tokens: int = 128
+    ward_atoms: int = 128
+    pin_sink_tokens: int = 1
+    sharpness_threshold: float = 0.35
+    carrier_decay: float = 0.995
+    use_log_count_bias: bool = True
+    use_index_correction: bool = True
+    top1_mass_threshold: float = 0.60
+
+    def __post_init__(self) -> None:
+        if self.frontier_tokens < 0:
+            raise ValueError(f"frontier_tokens must be >= 0, got {self.frontier_tokens}")
+        if self.ward_atoms < 0:
+            raise ValueError(f"ward_atoms must be >= 0, got {self.ward_atoms}")
+        if self.pin_sink_tokens < 0:
+            raise ValueError(f"pin_sink_tokens must be >= 0, got {self.pin_sink_tokens}")
+        if not (0.0 <= self.sharpness_threshold <= 1.0):
+            raise ValueError(f"sharpness_threshold must be in [0, 1], got {self.sharpness_threshold}")
+        if not (0.0 < self.carrier_decay <= 1.0):
+            raise ValueError(f"carrier_decay must be in (0, 1], got {self.carrier_decay}")
+        if not (0.0 <= self.top1_mass_threshold <= 1.0):
+            raise ValueError(f"top1_mass_threshold must be in [0, 1], got {self.top1_mass_threshold}")
+
+
+# ---------------------------------------------------------------------------
+# 2. Per-Head Sharpness Classifier
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class HeadSharpnessReport:
+    """Per-head causal attention sharpness classification report."""
+
+    sharp_head_indices: List[int]
+    diffuse_head_indices: List[int]
+    mean_norm_entropy: torch.Tensor  # [H] float32
+    mean_top1_mass: torch.Tensor     # [H] float32
+    sharpness_threshold: float
+    top1_mass_threshold: float
+
+
+@torch.no_grad()
+def classify_head_sharpness(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    sharpness_threshold: float = 0.35,
+    top1_mass_threshold: float = 0.60,
+) -> HeadSharpnessReport:
+    """Classify attention heads into sharp recall vs diffuse heads.
+
+    Given causal `(q, k)` of shape `[B, H, T, D]` (supports GQA where `k` has
+    `H_kv` dividing `H`), computes per-head:
+      - `mean_norm_entropy`: mean normalized causal attention entropy `H_h(t) / log(t + 1)`
+        for `t >= 1` (bounded in `[0, 1]`; `0` for one-hot copy, `1` for uniform).
+      - `mean_top1_mass`: mean maximum attention weight `max_j p(t, j)` for `t >= 1`.
+
+    Heads with `mean_norm_entropy <= sharpness_threshold` or
+    `mean_top1_mass >= top1_mass_threshold` are classified as **sharp**
+    (`PinnedSinkWardArchive`); the rest are **diffuse** (`FixedStateCarrier`).
+    """
+    if q.ndim != 4 or k.ndim != 4:
+        raise ValueError(f"Expected 4D [B, H, T, D] tensors, got q={tuple(q.shape)}, k={tuple(k.shape)}")
+    bsz, n_heads, seq_len, head_dim = q.shape
+    if k.shape[0] != bsz or k.shape[2] != seq_len or k.shape[3] != head_dim:
+        raise ValueError(f"Incompatible shapes: q={tuple(q.shape)}, k={tuple(k.shape)}")
+
+    if k.shape[1] != n_heads:
+        if n_heads % k.shape[1] != 0:
+            raise ValueError(f"q heads ({n_heads}) must be divisible by k heads ({k.shape[1]})")
+        k_exp = k.repeat_interleave(n_heads // k.shape[1], dim=1)
+    else:
+        k_exp = k
+
+    if seq_len <= 1:
+        mean_norm_entropy = torch.zeros(n_heads, dtype=torch.float32, device=q.device)
+        mean_top1_mass = torch.ones(n_heads, dtype=torch.float32, device=q.device)
+        return HeadSharpnessReport(
+            sharp_head_indices=list(range(n_heads)),
+            diffuse_head_indices=[],
+            mean_norm_entropy=mean_norm_entropy,
+            mean_top1_mass=mean_top1_mass,
+            sharpness_threshold=float(sharpness_threshold),
+            top1_mass_threshold=float(top1_mass_threshold),
+        )
+
+    qf = q.detach().float()
+    kf = k_exp.detach().float()
+    scale = 1.0 / math.sqrt(float(head_dim))
+    scores = torch.matmul(qf, kf.transpose(-2, -1)) * scale  # [B, H, T, T]
+
+    causal_mask = torch.triu(
+        torch.ones((seq_len, seq_len), device=q.device, dtype=torch.bool),
+        diagonal=1,
+    )
+    scores = scores.masked_fill(causal_mask.view(1, 1, seq_len, seq_len), float("-inf"))
+    probs = F.softmax(scores, dim=-1)  # [B, H, T, T]
+
+    # Exclude position t=0 because a 1-element distribution always has H=0 and top1=1.
+    probs_valid = probs[:, :, 1:, :]  # [B, H, T-1, T]
+    log_probs = torch.log(probs_valid.clamp(min=1e-12))
+    entropy = -(probs_valid * log_probs).sum(dim=-1)  # [B, H, T-1]
+
+    # Normalize each row t >= 1 by log(t + 1) so uniform attention has norm entropy == 1.0
+    pos_counts = torch.arange(2, seq_len + 1, device=q.device, dtype=torch.float32)  # [T-1]
+    max_entropy = torch.log(pos_counts).view(1, 1, seq_len - 1)
+    norm_entropy = (entropy / max_entropy).clamp(0.0, 1.0)
+
+    top1_mass = probs_valid.amax(dim=-1)  # [B, H, T-1]
+
+    mean_norm_entropy = norm_entropy.mean(dim=(0, 2)).cpu()  # [H]
+    mean_top1_mass = top1_mass.mean(dim=(0, 2)).cpu()        # [H]
+
+    sharp_indices: List[int] = []
+    diffuse_indices: List[int] = []
+    for h in range(n_heads):
+        h_ent = float(mean_norm_entropy[h].item())
+        h_top1 = float(mean_top1_mass[h].item())
+        if h_ent <= sharpness_threshold or h_top1 >= top1_mass_threshold:
+            sharp_indices.append(h)
+        else:
+            diffuse_indices.append(h)
+
+    return HeadSharpnessReport(
+        sharp_head_indices=sharp_indices,
+        diffuse_head_indices=diffuse_indices,
+        mean_norm_entropy=mean_norm_entropy,
+        mean_top1_mass=mean_top1_mass,
+        sharpness_threshold=float(sharpness_threshold),
+        top1_mass_threshold=float(top1_mass_threshold),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Fixed-State Carrier (Diffuse Heads, Strictly O(1))
+# ---------------------------------------------------------------------------
+
+
+def _positive_feature_map(x: torch.Tensor) -> torch.Tensor:
+    """Normalized positive feature map phi(x) = normalize(elu(x) + 1)."""
+    phi = F.elu(x.float()) + 1.0
+    return phi / phi.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+
+
+class FixedStateCarrier:
+    """Strictly O(1) fixed-state associative carrier for diffuse attention heads.
+
+    Maintains:
+      - Pinned initial sink: `sink_k [H_d, S, D_k]`, `sink_v [H_d, S, D_v]`
+      - Exact recent frontier: `frontier_k [H_d, F, D_k]`, `frontier_v [H_d, F, D_v]`
+      - Decayed associative state: `kv_state [H_d, D_k, D_v]`, `k_norm_state [H_d, D_k]`
+
+    All buffers are preallocated once at fixed shapes and mutated in-place,
+    guaranteeing constant physical memory (`exact_bytes()`) independent of sequence
+    length `L` and zero gradient steps.
+    """
+
+    def __init__(
+        self,
+        num_heads: int,
+        head_dim: int,
+        value_dim: Optional[int] = None,
+        config: Optional[CrystallizedConfig] = None,
+        dtype: torch.dtype = torch.float32,
+        device: Union[str, torch.device] = "cpu",
+    ) -> None:
+        self.num_heads = int(num_heads)
+        self.head_dim = int(head_dim)
+        self.value_dim = int(head_dim if value_dim is None else value_dim)
+        self.config = config or CrystallizedConfig()
+        self.dtype = dtype
+        self.device = torch.device(device)
+
+        s_cap = self.config.pin_sink_tokens
+        f_cap = self.config.frontier_tokens
+
+        self.sink_k = torch.zeros((self.num_heads, s_cap, self.head_dim), dtype=dtype, device=self.device)
+        self.sink_v = torch.zeros((self.num_heads, s_cap, self.value_dim), dtype=dtype, device=self.device)
+        self.frontier_k = torch.zeros((self.num_heads, f_cap, self.head_dim), dtype=dtype, device=self.device)
+        self.frontier_v = torch.zeros((self.num_heads, f_cap, self.value_dim), dtype=dtype, device=self.device)
+        self.kv_state = torch.zeros(
+            (self.num_heads, self.head_dim, self.value_dim), dtype=torch.float32, device=self.device
+        )
+        self.k_norm_state = torch.zeros((self.num_heads, self.head_dim), dtype=torch.float32, device=self.device)
+
+        self.active_sink: int = 0
+        self.active_frontier: int = 0
+        self.carrier_tokens: int = 0
+        self.total_tokens_seen: int = 0
+
+    @torch.no_grad()
+    def _absorb_into_carrier(self, k_ev: torch.Tensor, v_ev: torch.Tensor) -> None:
+        """Absorb evicted tokens [H_d, E, D] into decayed associative carrier state."""
+        e_len = int(k_ev.shape[1])
+        if e_len == 0:
+            return
+        gamma = float(self.config.carrier_decay)
+        phi_k = _positive_feature_map(k_ev)  # [H_d, E, D_k] float32
+        vf = v_ev.detach().float()           # [H_d, E, D_v] float32
+
+        # Decay existing state by gamma^E
+        self.kv_state.mul_(gamma ** e_len)
+        self.k_norm_state.mul_(gamma ** e_len)
+
+        # Weight newest evicted token by gamma^0, oldest by gamma^(E-1)
+        exponents = torch.arange(e_len - 1, -1, -1, device=phi_k.device, dtype=torch.float32)
+        weights = (gamma ** exponents).view(1, e_len, 1)
+        phi_k_w = phi_k * weights
+
+        self.kv_state.add_(torch.einsum("htd,htv->hdv", phi_k_w, vf))
+        self.k_norm_state.add_(phi_k_w.sum(dim=1))
+        self.carrier_tokens += e_len
+
+    @torch.no_grad()
+    def update(self, k_new: torch.Tensor, v_new: torch.Tensor) -> None:
+        """Stream new KV tokens [H_d, T, D] or [1, H_d, T, D] into the carrier (zero gradients)."""
+        k_in, v_in = _normalize_kv_input(k_new, v_new, self.num_heads, self.head_dim, self.value_dim)
+        t_len = int(k_in.shape[1])
+        if t_len == 0:
+            return
+
+        k_in = k_in.detach().to(device=self.device, dtype=self.dtype)
+        v_in = v_in.detach().to(device=self.device, dtype=self.dtype)
+
+        s_cap = self.config.pin_sink_tokens
+        f_cap = self.config.frontier_tokens
+
+        offset = 0
+        # 1. Fill pinned sink (immutable once filled)
+        if self.active_sink < s_cap:
+            take = min(s_cap - self.active_sink, t_len)
+            self.sink_k[:, self.active_sink : self.active_sink + take].copy_(k_in[:, :take])
+            self.sink_v[:, self.active_sink : self.active_sink + take].copy_(v_in[:, :take])
+            self.active_sink += take
+            offset += take
+
+        # 2. Push remaining tokens into frontier, spilling oldest into carrier
+        if offset < t_len:
+            k_rem = k_in[:, offset:]
+            v_rem = v_in[:, offset:]
+            if f_cap == 0:
+                self._absorb_into_carrier(k_rem, v_rem)
+            else:
+                if self.active_frontier > 0:
+                    k_comb = torch.cat([self.frontier_k[:, : self.active_frontier], k_rem], dim=1)
+                    v_comb = torch.cat([self.frontier_v[:, : self.active_frontier], v_rem], dim=1)
+                else:
+                    k_comb = k_rem
+                    v_comb = v_rem
+
+                total_f = int(k_comb.shape[1])
+                if total_f <= f_cap:
+                    self.frontier_k[:, :total_f].copy_(k_comb)
+                    self.frontier_v[:, :total_f].copy_(v_comb)
+                    self.active_frontier = total_f
+                else:
+                    ov = total_f - f_cap
+                    self._absorb_into_carrier(k_comb[:, :ov], v_comb[:, :ov])
+                    self.frontier_k.copy_(k_comb[:, ov:])
+                    self.frontier_v.copy_(v_comb[:, ov:])
+                    self.active_frontier = f_cap
+
+        self.total_tokens_seen += t_len
+
+    def attend(
+        self,
+        q: torch.Tensor,
+        query_pos: Optional[Union[int, torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        """Attend queries `[H_q, T_q, D_k]` or `[B, H_q, T_q, D_k]` over sink + frontier + carrier."""
+        squeeze_batch = False
+        if q.ndim == 3:
+            q_4d = q.unsqueeze(0)
+            squeeze_batch = True
+        elif q.ndim == 4:
+            q_4d = q
+        else:
+            raise ValueError(f"Expected 3D or 4D query tensor, got shape {tuple(q.shape)}")
+
+        bsz, q_heads, t_q, d_k = q_4d.shape
+        if d_k != self.head_dim:
+            raise ValueError(f"Query head_dim {d_k} != carrier head_dim {self.head_dim}")
+        if q_heads % self.num_heads != 0:
+            raise ValueError(f"Query heads ({q_heads}) must be a multiple of carrier KV heads ({self.num_heads})")
+        n_rep = q_heads // self.num_heads
+
+        if self.total_tokens_seen == 0:
+            out = torch.zeros((bsz, q_heads, t_q, self.value_dim), dtype=q.dtype, device=q.device)
+            return out.squeeze(0) if squeeze_batch else out
+
+        q_f = q_4d.to(device=self.device, dtype=torch.float32)
+
+        # Assemble exact sink + frontier KV
+        k_parts: List[torch.Tensor] = []
+        v_parts: List[torch.Tensor] = []
+        pos_parts: List[torch.Tensor] = []
+        if self.active_sink > 0:
+            k_parts.append(self.sink_k[:, : self.active_sink])
+            v_parts.append(self.sink_v[:, : self.active_sink])
+            pos_parts.append(torch.arange(0, self.active_sink, device=self.device, dtype=torch.float32))
+        if self.active_frontier > 0:
+            k_parts.append(self.frontier_k[:, : self.active_frontier])
+            v_parts.append(self.frontier_v[:, : self.active_frontier])
+            f_start = self.total_tokens_seen - self.active_frontier
+            pos_parts.append(
+                torch.arange(f_start, self.total_tokens_seen, device=self.device, dtype=torch.float32)
+            )
+
+        m_exact = self.active_sink + self.active_frontier
+        out_exact: Optional[torch.Tensor] = None
+        if m_exact > 0:
+            k_ex = torch.cat(k_parts, dim=1).float()  # [H_d, M, D_k]
+            v_ex = torch.cat(v_parts, dim=1).float()  # [H_d, M, D_v]
+            if n_rep > 1:
+                k_ex = k_ex.repeat_interleave(n_rep, dim=0)
+                v_ex = v_ex.repeat_interleave(n_rep, dim=0)
+            scores = torch.matmul(q_f, k_ex.unsqueeze(0).transpose(-2, -1)) / math.sqrt(float(d_k))
+
+            if query_pos is not None and self.config.use_index_correction:
+                pos_ex = torch.cat(pos_parts, dim=0)  # [M]
+                if isinstance(query_pos, int):
+                    q_p = torch.arange(query_pos, query_pos + t_q, device=self.device, dtype=torch.float32)
+                else:
+                    q_p = query_pos.to(device=self.device, dtype=torch.float32).reshape(t_q)
+                mask = pos_ex.view(1, 1, 1, m_exact) > q_p.view(1, 1, t_q, 1)
+                scores = scores.masked_fill(mask, float("-inf"))
+
+            weights = F.softmax(scores, dim=-1)
+            weights = torch.nan_to_num(weights, nan=0.0)
+            out_exact = torch.matmul(weights, v_ex.unsqueeze(0))
+
+        if self.carrier_tokens == 0:
+            assert out_exact is not None
+            out = out_exact.to(device=q.device, dtype=q.dtype)
+            return out.squeeze(0) if squeeze_batch else out
+
+        # Carrier readout
+        phi_q = _positive_feature_map(q_f)  # [B, H_q, T_q, D_k]
+        kv_st = self.kv_state.repeat_interleave(n_rep, dim=0) if n_rep > 1 else self.kv_state
+        kn_st = self.k_norm_state.repeat_interleave(n_rep, dim=0) if n_rep > 1 else self.k_norm_state
+
+        num = torch.einsum("bhtd,hdv->bhtv", phi_q, kv_st)
+        den = torch.einsum("bhtd,hd->bht", phi_q, kn_st).clamp(min=1e-6)
+        out_carrier = num / den.unsqueeze(-1)
+
+        if out_exact is None:
+            out = out_carrier.to(device=q.device, dtype=q.dtype)
+            return out.squeeze(0) if squeeze_batch else out
+
+        # Smooth, bounded combination between exact sink+frontier and carrier readout
+        w_carrier = (den / (den + float(m_exact))).unsqueeze(-1)
+        out = ((1.0 - w_carrier) * out_exact + w_carrier * out_carrier).to(device=q.device, dtype=q.dtype)
+        return out.squeeze(0) if squeeze_batch else out
+
+    def attend_with_query_kv(
+        self,
+        q: torch.Tensor,
+        k_q: torch.Tensor,
+        v_q: torch.Tensor,
+        query_pos: Optional[Union[int, torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        """Attend causally over `[past_carrier_state | current_query_kv]` WITHOUT mutating state."""
+        squeeze_batch = False
+        if q.ndim == 3:
+            q_4d = q.unsqueeze(0)
+            squeeze_batch = True
+        elif q.ndim == 4:
+            q_4d = q
+        else:
+            raise ValueError(f"Expected 3D or 4D query tensor, got shape {tuple(q.shape)}")
+
+        k_4d = k_q.unsqueeze(0) if k_q.ndim == 3 else k_q
+        v_4d = v_q.unsqueeze(0) if v_q.ndim == 3 else v_q
+        if k_4d.ndim != 4 or v_4d.ndim != 4:
+            raise ValueError(
+                f"Expected 3D or 4D query KV tensors, got k_q={tuple(k_q.shape)}, v_q={tuple(v_q.shape)}"
+            )
+
+        bsz, q_heads, t_q, d_k = q_4d.shape
+        if d_k != self.head_dim:
+            raise ValueError(f"Query head_dim {d_k} != carrier head_dim {self.head_dim}")
+        if q_heads % self.num_heads != 0:
+            raise ValueError(f"Query heads ({q_heads}) must be a multiple of carrier KV heads ({self.num_heads})")
+        if k_4d.shape != (bsz, self.num_heads, t_q, self.head_dim):
+            raise ValueError(
+                f"Expected k_q shape {(bsz, self.num_heads, t_q, self.head_dim)}, got {tuple(k_4d.shape)}"
+            )
+        if v_4d.shape != (bsz, self.num_heads, t_q, self.value_dim):
+            raise ValueError(
+                f"Expected v_q shape {(bsz, self.num_heads, t_q, self.value_dim)}, got {tuple(v_4d.shape)}"
+            )
+
+        if t_q == 0:
+            out = torch.zeros((bsz, q_heads, 0, self.value_dim), dtype=q.dtype, device=q.device)
+            return out.squeeze(0) if squeeze_batch else out
+
+        n_rep = q_heads // self.num_heads
+        q_f = q_4d.to(device=self.device, dtype=torch.float32)
+        k_qf = k_4d.to(device=self.device, dtype=torch.float32)
+        v_qf = v_4d.to(device=self.device, dtype=torch.float32)
+
+        # Assemble exact [sink | frontier | k_q] without mutating carrier buffers
+        k_parts: List[torch.Tensor] = []
+        v_parts: List[torch.Tensor] = []
+        pos_parts: List[torch.Tensor] = []
+
+        if self.active_sink > 0:
+            k_parts.append(self.sink_k[:, : self.active_sink].float().unsqueeze(0).expand(bsz, -1, -1, -1))
+            v_parts.append(self.sink_v[:, : self.active_sink].float().unsqueeze(0).expand(bsz, -1, -1, -1))
+            pos_parts.append(torch.arange(0, self.active_sink, device=self.device, dtype=torch.float32))
+        if self.active_frontier > 0:
+            k_parts.append(self.frontier_k[:, : self.active_frontier].float().unsqueeze(0).expand(bsz, -1, -1, -1))
+            v_parts.append(self.frontier_v[:, : self.active_frontier].float().unsqueeze(0).expand(bsz, -1, -1, -1))
+            f_start = self.total_tokens_seen - self.active_frontier
+            pos_parts.append(
+                torch.arange(f_start, self.total_tokens_seen, device=self.device, dtype=torch.float32)
+            )
+
+        k_parts.append(k_qf)
+        v_parts.append(v_qf)
+        pos_parts.append(
+            torch.arange(
+                self.total_tokens_seen,
+                self.total_tokens_seen + t_q,
+                device=self.device,
+                dtype=torch.float32,
+            )
+        )
+
+        m_exact = self.active_sink + self.active_frontier + t_q
+        k_ex = torch.cat(k_parts, dim=2)   # [B, H_d, M_exact, D_k]
+        v_ex = torch.cat(v_parts, dim=2)   # [B, H_d, M_exact, D_v]
+        pos_ex = torch.cat(pos_parts, dim=0)  # [M_exact]
+
+        if n_rep > 1:
+            k_ex = k_ex.repeat_interleave(n_rep, dim=1)
+            v_ex = v_ex.repeat_interleave(n_rep, dim=1)
+
+        scores = torch.matmul(q_f, k_ex.transpose(-2, -1)) / math.sqrt(float(d_k))
+
+        if query_pos is None:
+            q_p = torch.arange(
+                self.total_tokens_seen,
+                self.total_tokens_seen + t_q,
+                device=self.device,
+                dtype=torch.float32,
+            )
+        elif isinstance(query_pos, int):
+            q_p = torch.arange(query_pos, query_pos + t_q, device=self.device, dtype=torch.float32)
+        else:
+            q_p = query_pos.to(device=self.device, dtype=torch.float32).reshape(t_q)
+
+        mask = pos_ex.view(1, 1, 1, m_exact) > q_p.view(1, 1, t_q, 1)
+        scores = scores.masked_fill(mask, float("-inf"))
+
+        weights = F.softmax(scores, dim=-1)
+        weights = torch.nan_to_num(weights, nan=0.0)
+        out_exact = torch.matmul(weights, v_ex)
+
+        if self.carrier_tokens == 0:
+            out = out_exact.to(device=q.device, dtype=q.dtype)
+            return out.squeeze(0) if squeeze_batch else out
+
+        # Immutable past carrier readout
+        phi_q = _positive_feature_map(q_f)  # [B, H_q, T_q, D_k]
+        kv_st = self.kv_state.repeat_interleave(n_rep, dim=0) if n_rep > 1 else self.kv_state
+        kn_st = self.k_norm_state.repeat_interleave(n_rep, dim=0) if n_rep > 1 else self.k_norm_state
+
+        num = torch.einsum("bhtd,hdv->bhtv", phi_q, kv_st)
+        den = torch.einsum("bhtd,hd->bht", phi_q, kn_st).clamp(min=1e-6)
+        out_carrier = num / den.unsqueeze(-1)
+
+        w_carrier = (den / (den + float(m_exact))).unsqueeze(-1)
+        out = ((1.0 - w_carrier) * out_exact + w_carrier * out_carrier).to(device=q.device, dtype=q.dtype)
+        return out.squeeze(0) if squeeze_batch else out
+
+    def exact_bytes(self) -> int:
+        """Deduplicated physical byte footprint of all carrier tensors (strictly O(1))."""
+        return _deduplicated_tensor_bytes(
+            (
+                self.sink_k,
+                self.sink_v,
+                self.frontier_k,
+                self.frontier_v,
+                self.kv_state,
+                self.k_norm_state,
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
+# 4. Pinned-Sink Ward Archive (Sharp Recall Heads, Strictly O(1))
+# ---------------------------------------------------------------------------
+
+
+_PSWA_MAGIC = b"PSWA"
+_PSWA_VERSION = 1
+_PSWA_HEADER_FMT = "<4sBBIIIIIIIIIddBB"
+
+
+class PinnedSinkWardArchive:
+    """Strictly O(1) pinned-sink + recent frontier + Ward-merged KV archive.
+
+    Per KV-head fixed-capacity tensors (allocated once, mutated in-place):
+      - `sink_k, sink_v`: `[H, S, D]` (pinned first `S` tokens, immutable once filled)
+      - `atom_k, atom_v`: `[H, R, D]`, `atom_counts`: `[H, R]` (fp32), `atom_pos`: `[H, R]` (fp32)
+      - `frontier_k, frontier_v`: `[H, F, D]`, `frontier_pos`: `[H, F]` (fp32)
+
+    When `frontier` overflows, oldest tokens move into the Ward archive. When
+    archive entries exceed `R`, pairs minimizing Ward's minimum-variance criterion
+      Delta_E(i, j) = (c_i * c_j / (c_i + c_j)) * (||k_i - k_j||^2 + ||v_i - v_j||^2)
+    are merged (vectorized across heads), updating `c_new`, `k_new`, `v_new`, and
+    count-weighted mean position `pos_new`.
+    """
+
+    def __init__(
+        self,
+        num_heads: int,
+        head_dim: int,
+        config: Optional[CrystallizedConfig] = None,
+        dtype: torch.dtype = torch.float32,
+        device: Union[str, torch.device] = "cpu",
+    ) -> None:
+        self.num_heads = int(num_heads)
+        self.head_dim = int(head_dim)
+        self.config = config or CrystallizedConfig()
+        self.dtype = dtype
+        self.device = torch.device(device)
+
+        s_cap = self.config.pin_sink_tokens
+        r_cap = self.config.ward_atoms
+        f_cap = self.config.frontier_tokens
+
+        self.sink_k = torch.zeros((self.num_heads, s_cap, self.head_dim), dtype=dtype, device=self.device)
+        self.sink_v = torch.zeros((self.num_heads, s_cap, self.head_dim), dtype=dtype, device=self.device)
+
+        self.atom_k = torch.zeros((self.num_heads, r_cap, self.head_dim), dtype=dtype, device=self.device)
+        self.atom_v = torch.zeros((self.num_heads, r_cap, self.head_dim), dtype=dtype, device=self.device)
+        self.atom_counts = torch.zeros((self.num_heads, r_cap), dtype=torch.float32, device=self.device)
+        self.atom_pos = torch.zeros((self.num_heads, r_cap), dtype=torch.float32, device=self.device)
+
+        self.frontier_k = torch.zeros((self.num_heads, f_cap, self.head_dim), dtype=dtype, device=self.device)
+        self.frontier_v = torch.zeros((self.num_heads, f_cap, self.head_dim), dtype=dtype, device=self.device)
+        self.frontier_pos = torch.zeros((self.num_heads, f_cap), dtype=torch.float32, device=self.device)
+
+        self.total_tokens_seen: int = 0
+        self.active_atoms: int = 0
+        self.active_frontier: int = 0
+        self.active_sink: int = 0
+
+    @torch.no_grad()
+    def _ward_compress_pool(
+        self,
+        k_pool: torch.Tensor,
+        v_pool: torch.Tensor,
+        c_pool: torch.Tensor,
+        p_pool: torch.Tensor,
+        target_r: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Vectorized Ward minimum-variance merging reducing `M` atoms down to `target_r`."""
+        h_dim, m_len, d_dim = k_pool.shape
+        if m_len <= target_r:
+            return k_pool, v_pool, c_pool, p_pool
+
+        kf = k_pool.float().clone()
+        vf = v_pool.float().clone()
+        cf = c_pool.float().clone()
+        pf = p_pool.float().clone()
+
+        # Pairwise squared Euclidean distance ||k_i - k_j||^2 + ||v_i - v_j||^2: [H, M, M]
+        k_norm2 = kf.pow(2).sum(dim=-1, keepdim=True)  # [H, M, 1]
+        v_norm2 = vf.pow(2).sum(dim=-1, keepdim=True)
+        dist_sq = (
+            (k_norm2 + k_norm2.transpose(-2, -1) - 2.0 * torch.matmul(kf, kf.transpose(-2, -1))).clamp(min=0.0)
+            + (v_norm2 + v_norm2.transpose(-2, -1) - 2.0 * torch.matmul(vf, vf.transpose(-2, -1))).clamp(min=0.0)
+        )
+
+        # Ward cost matrix: [H, M, M]
+        ci = cf.unsqueeze(2)  # [H, M, 1]
+        cj = cf.unsqueeze(1)  # [H, 1, M]
+        cost = (ci * cj / (ci + cj).clamp(min=1e-12)) * dist_sq
+
+        # Mask lower triangle + diagonal to +inf so every pair (i < j) is unique
+        tri_mask = torch.tril(torch.ones((m_len, m_len), device=kf.device, dtype=torch.bool), diagonal=0)
+        cost.masked_fill_(tri_mask.unsqueeze(0), float("inf"))
+
+        alive = torch.ones((h_dim, m_len), device=kf.device, dtype=torch.bool)
+        head_idx = torch.arange(h_dim, device=kf.device)
+        m_arange = torch.arange(m_len, device=kf.device).unsqueeze(0)  # [1, M]
+        inf_row = torch.full((h_dim, m_len), float("inf"), device=kf.device, dtype=torch.float32)
+        cost_flat = cost.view(h_dim, m_len * m_len)
+        n_merges = m_len - target_r
+
+        for _ in range(n_merges):
+            flat_idx = cost_flat.argmin(dim=-1)                        # [H]
+            idx_i = torch.div(flat_idx, m_len, rounding_mode="floor")  # [H]
+            idx_j = flat_idx % m_len                                   # [H]
+
+            c_i = cf[head_idx, idx_i]  # [H]
+            c_j = cf[head_idx, idx_j]  # [H]
+            c_new = c_i + c_j          # [H]
+            inv_c = 1.0 / c_new.clamp(min=1e-12)
+
+            w_i = (c_i * inv_c).unsqueeze(-1)  # [H, 1]
+            w_j = (c_j * inv_c).unsqueeze(-1)
+
+            k_new = w_i * kf[head_idx, idx_i] + w_j * kf[head_idx, idx_j]  # [H, D]
+            v_new = w_i * vf[head_idx, idx_i] + w_j * vf[head_idx, idx_j]  # [H, D]
+            p_new = (c_i * pf[head_idx, idx_i] + c_j * pf[head_idx, idx_j]) * inv_c
+
+            # Write merged atom into slot idx_i, retire slot idx_j
+            kf[head_idx, idx_i] = k_new
+            vf[head_idx, idx_i] = v_new
+            cf[head_idx, idx_i] = c_new
+            pf[head_idx, idx_i] = p_new
+            alive[head_idx, idx_j] = False
+
+            # Invalidate retired slot idx_j in cost matrix
+            cost[head_idx, idx_j, :] = float("inf")
+            cost[head_idx, :, idx_j] = float("inf")
+
+            # Recompute exact Ward costs between updated slot idx_i and all alive slots
+            dk = (kf - k_new.unsqueeze(1)).pow(2).sum(dim=-1)  # [H, M]
+            dv = (vf - v_new.unsqueeze(1)).pow(2).sum(dim=-1)  # [H, M]
+            c_new_col = c_new.unsqueeze(1)
+            new_row = (c_new_col * cf / (c_new_col + cf).clamp(min=1e-12)) * (dk + dv)
+            new_row.masked_fill_(~alive, float("inf"))
+            new_row[head_idx, idx_i] = float("inf")
+
+            # Maintain strict upper-triangular storage: (a < b) stored at cost[h, a, b]
+            idx_i_col = idx_i.unsqueeze(1)
+            cost[head_idx, idx_i, :] = torch.where(m_arange > idx_i_col, new_row, inf_row)
+            cost[head_idx, :, idx_i] = torch.where(m_arange < idx_i_col, new_row, inf_row)
+
+        # Compact the exactly `target_r` surviving atoms per head
+        # Sorting alive descending or using nonzero preserves deterministic order
+        out_k = kf[alive].view(h_dim, target_r, d_dim)
+        out_v = vf[alive].view(h_dim, target_r, d_dim)
+        out_c = cf[alive].view(h_dim, target_r)
+        out_p = pf[alive].view(h_dim, target_r)
+        return out_k, out_v, out_c, out_p
+
+    @torch.no_grad()
+    def _push_to_ward(self, k_ov: torch.Tensor, v_ov: torch.Tensor, pos_ov: torch.Tensor) -> None:
+        """Push overflow tokens `[H, E, D]` into the Ward archive in O(R^2) sub-batches."""
+        r_cap = self.config.ward_atoms
+        if r_cap == 0 or k_ov.shape[1] == 0:
+            return
+
+        ov_len = int(k_ov.shape[1])
+        # Process in bounded sub-batches of size <= max(R, 32) so peak temp memory is O(R^2)
+        step = max(r_cap, 32)
+        for start in range(0, ov_len, step):
+            end = min(start + step, ov_len)
+            kb = k_ov[:, start:end]
+            vb = v_ov[:, start:end]
+            pb = pos_ov[:, start:end]
+            cb = torch.ones((self.num_heads, end - start), dtype=torch.float32, device=self.device)
+
+            if self.active_atoms > 0:
+                k_pool = torch.cat([self.atom_k[:, : self.active_atoms], kb], dim=1)
+                v_pool = torch.cat([self.atom_v[:, : self.active_atoms], vb], dim=1)
+                c_pool = torch.cat([self.atom_counts[:, : self.active_atoms], cb], dim=1)
+                p_pool = torch.cat([self.atom_pos[:, : self.active_atoms], pb], dim=1)
+            else:
+                k_pool, v_pool, c_pool, p_pool = kb, vb, cb, pb
+
+            m_len = int(k_pool.shape[1])
+            if m_len <= r_cap:
+                self.atom_k[:, :m_len].copy_(k_pool.to(dtype=self.dtype))
+                self.atom_v[:, :m_len].copy_(v_pool.to(dtype=self.dtype))
+                self.atom_counts[:, :m_len].copy_(c_pool)
+                self.atom_pos[:, :m_len].copy_(p_pool)
+                self.active_atoms = m_len
+            else:
+                out_k, out_v, out_c, out_p = self._ward_compress_pool(k_pool, v_pool, c_pool, p_pool, r_cap)
+                self.atom_k.copy_(out_k.to(dtype=self.dtype))
+                self.atom_v.copy_(out_v.to(dtype=self.dtype))
+                self.atom_counts.copy_(out_c)
+                self.atom_pos.copy_(out_p)
+                self.active_atoms = r_cap
+
+    @torch.no_grad()
+    def update(self, k_new: torch.Tensor, v_new: torch.Tensor) -> None:
+        """Stream new KV tokens `[H, T, D]` or `[1, H, T, D]` into the archive (zero gradients)."""
+        k_in, v_in = _normalize_kv_input(k_new, v_new, self.num_heads, self.head_dim, self.head_dim)
+        t_len = int(k_in.shape[1])
+        if t_len == 0:
+            return
+
+        k_in = k_in.detach().to(device=self.device, dtype=self.dtype)
+        v_in = v_in.detach().to(device=self.device, dtype=self.dtype)
+        pos_in = torch.arange(
+            self.total_tokens_seen,
+            self.total_tokens_seen + t_len,
+            dtype=torch.float32,
+            device=self.device,
+        ).unsqueeze(0).expand(self.num_heads, t_len)
+
+        s_cap = self.config.pin_sink_tokens
+        f_cap = self.config.frontier_tokens
+
+        offset = 0
+        # 1. Fill pinned sink (immutable once filled)
+        if self.active_sink < s_cap:
+            take = min(s_cap - self.active_sink, t_len)
+            self.sink_k[:, self.active_sink : self.active_sink + take].copy_(k_in[:, :take])
+            self.sink_v[:, self.active_sink : self.active_sink + take].copy_(v_in[:, :take])
+            self.active_sink += take
+            offset += take
+
+        # 2. Push remaining tokens into frontier; overflow goes to Ward archive
+        if offset < t_len:
+            k_rem = k_in[:, offset:]
+            v_rem = v_in[:, offset:]
+            pos_rem = pos_in[:, offset:]
+
+            if f_cap == 0:
+                self._push_to_ward(k_rem, v_rem, pos_rem)
+            else:
+                if self.active_frontier > 0:
+                    k_comb = torch.cat([self.frontier_k[:, : self.active_frontier], k_rem], dim=1)
+                    v_comb = torch.cat([self.frontier_v[:, : self.active_frontier], v_rem], dim=1)
+                    p_comb = torch.cat([self.frontier_pos[:, : self.active_frontier], pos_rem], dim=1)
+                else:
+                    k_comb, v_comb, p_comb = k_rem, v_rem, pos_rem
+
+                total_f = int(k_comb.shape[1])
+                if total_f <= f_cap:
+                    self.frontier_k[:, :total_f].copy_(k_comb)
+                    self.frontier_v[:, :total_f].copy_(v_comb)
+                    self.frontier_pos[:, :total_f].copy_(p_comb)
+                    self.active_frontier = total_f
+                else:
+                    ov = total_f - f_cap
+                    self._push_to_ward(k_comb[:, :ov], v_comb[:, :ov], p_comb[:, :ov])
+                    self.frontier_k.copy_(k_comb[:, ov:])
+                    self.frontier_v.copy_(v_comb[:, ov:])
+                    self.frontier_pos.copy_(p_comb[:, ov:])
+                    self.active_frontier = f_cap
+
+        self.total_tokens_seen += t_len
+
+    def attend(
+        self,
+        q: torch.Tensor,
+        query_pos: Optional[Union[int, torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        """Attend queries `[H_q, T_q, D]` or `[B, H_q, T_q, D]` over `[sink | atoms | frontier]`.
+
+        Applies exact `log(count)` logit bias to Ward-merged atoms when
+        `config.use_log_count_bias=True`, and exact causal position masking using
+        tracked atom mean positions when `query_pos` is supplied and
+        `config.use_index_correction=True`.
+        """
+        squeeze_batch = False
+        if q.ndim == 3:
+            q_4d = q.unsqueeze(0)
+            squeeze_batch = True
+        elif q.ndim == 4:
+            q_4d = q
+        else:
+            raise ValueError(f"Expected 3D or 4D query tensor, got shape {tuple(q.shape)}")
+
+        bsz, q_heads, t_q, d_k = q_4d.shape
+        if d_k != self.head_dim:
+            raise ValueError(f"Query head_dim {d_k} != archive head_dim {self.head_dim}")
+        if q_heads % self.num_heads != 0:
+            raise ValueError(f"Query heads ({q_heads}) must be a multiple of archive KV heads ({self.num_heads})")
+        n_rep = q_heads // self.num_heads
+
+        m_total = self.active_sink + self.active_atoms + self.active_frontier
+        if m_total == 0:
+            out = torch.zeros((bsz, q_heads, t_q, self.head_dim), dtype=q.dtype, device=q.device)
+            return out.squeeze(0) if squeeze_batch else out
+
+        k_parts: List[torch.Tensor] = []
+        v_parts: List[torch.Tensor] = []
+        bias_parts: List[torch.Tensor] = []
+        pos_parts: List[torch.Tensor] = []
+
+        if self.active_sink > 0:
+            k_parts.append(self.sink_k[:, : self.active_sink])
+            v_parts.append(self.sink_v[:, : self.active_sink])
+            bias_parts.append(torch.zeros((self.num_heads, self.active_sink), dtype=torch.float32, device=self.device))
+            pos_parts.append(
+                torch.arange(0, self.active_sink, dtype=torch.float32, device=self.device)
+                .unsqueeze(0)
+                .expand(self.num_heads, self.active_sink)
+            )
+
+        if self.active_atoms > 0:
+            k_parts.append(self.atom_k[:, : self.active_atoms])
+            v_parts.append(self.atom_v[:, : self.active_atoms])
+            if self.config.use_log_count_bias:
+                bias_parts.append(torch.log(self.atom_counts[:, : self.active_atoms].clamp(min=1.0)))
+            else:
+                bias_parts.append(
+                    torch.zeros((self.num_heads, self.active_atoms), dtype=torch.float32, device=self.device)
+                )
+            pos_parts.append(self.atom_pos[:, : self.active_atoms])
+
+        if self.active_frontier > 0:
+            k_parts.append(self.frontier_k[:, : self.active_frontier])
+            v_parts.append(self.frontier_v[:, : self.active_frontier])
+            bias_parts.append(
+                torch.zeros((self.num_heads, self.active_frontier), dtype=torch.float32, device=self.device)
+            )
+            pos_parts.append(self.frontier_pos[:, : self.active_frontier])
+
+        k_all = torch.cat(k_parts, dim=1).float()      # [H, M, D]
+        v_all = torch.cat(v_parts, dim=1).float()      # [H, M, D]
+        log_bias = torch.cat(bias_parts, dim=1)        # [H, M]
+        pos_all = torch.cat(pos_parts, dim=1)          # [H, M]
+
+        if n_rep > 1:
+            k_all = k_all.repeat_interleave(n_rep, dim=0)
+            v_all = v_all.repeat_interleave(n_rep, dim=0)
+            log_bias = log_bias.repeat_interleave(n_rep, dim=0)
+            pos_all = pos_all.repeat_interleave(n_rep, dim=0)
+
+        q_f = q_4d.to(device=self.device, dtype=torch.float32)
+        logits = torch.matmul(q_f, k_all.unsqueeze(0).transpose(-2, -1)) / math.sqrt(float(d_k))
+        logits = logits + log_bias.view(1, q_heads, 1, m_total)
+
+        if query_pos is not None and self.config.use_index_correction:
+            if isinstance(query_pos, int):
+                q_p = torch.arange(query_pos, query_pos + t_q, device=self.device, dtype=torch.float32)
+            else:
+                q_p = query_pos.to(device=self.device, dtype=torch.float32).reshape(t_q)
+            causal_mask = pos_all.view(1, q_heads, 1, m_total) > q_p.view(1, 1, t_q, 1)
+            logits = logits.masked_fill(causal_mask, float("-inf"))
+
+        attn_weights = F.softmax(logits, dim=-1)
+        attn_weights = torch.nan_to_num(attn_weights, nan=0.0)
+        out = torch.matmul(attn_weights, v_all.unsqueeze(0)).to(device=q.device, dtype=q.dtype)
+        return out.squeeze(0) if squeeze_batch else out
+
+    def attend_with_query_kv(
+        self,
+        q: torch.Tensor,
+        k_q: torch.Tensor,
+        v_q: torch.Tensor,
+        query_pos: Optional[Union[int, torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        """Attend causally over `[sink | active_atoms | active_frontier | k_q]` WITHOUT mutating archive state."""
+        squeeze_batch = False
+        if q.ndim == 3:
+            q_4d = q.unsqueeze(0)
+            squeeze_batch = True
+        elif q.ndim == 4:
+            q_4d = q
+        else:
+            raise ValueError(f"Expected 3D or 4D query tensor, got shape {tuple(q.shape)}")
+
+        k_4d = k_q.unsqueeze(0) if k_q.ndim == 3 else k_q
+        v_4d = v_q.unsqueeze(0) if v_q.ndim == 3 else v_q
+        if k_4d.ndim != 4 or v_4d.ndim != 4:
+            raise ValueError(
+                f"Expected 3D or 4D query KV tensors, got k_q={tuple(k_q.shape)}, v_q={tuple(v_q.shape)}"
+            )
+
+        bsz, q_heads, t_q, d_k = q_4d.shape
+        if d_k != self.head_dim:
+            raise ValueError(f"Query head_dim {d_k} != archive head_dim {self.head_dim}")
+        if q_heads % self.num_heads != 0:
+            raise ValueError(f"Query heads ({q_heads}) must be a multiple of archive KV heads ({self.num_heads})")
+        if k_4d.shape != (bsz, self.num_heads, t_q, self.head_dim):
+            raise ValueError(
+                f"Expected k_q shape {(bsz, self.num_heads, t_q, self.head_dim)}, got {tuple(k_4d.shape)}"
+            )
+        if v_4d.shape != (bsz, self.num_heads, t_q, self.head_dim):
+            raise ValueError(
+                f"Expected v_q shape {(bsz, self.num_heads, t_q, self.head_dim)}, got {tuple(v_4d.shape)}"
+            )
+
+        if t_q == 0:
+            out = torch.zeros((bsz, q_heads, 0, self.head_dim), dtype=q.dtype, device=q.device)
+            return out.squeeze(0) if squeeze_batch else out
+
+        n_rep = q_heads // self.num_heads
+        m_total = self.active_sink + self.active_atoms + self.active_frontier + t_q
+
+        k_parts: List[torch.Tensor] = []
+        v_parts: List[torch.Tensor] = []
+        bias_parts: List[torch.Tensor] = []
+        pos_parts: List[torch.Tensor] = []
+
+        if self.active_sink > 0:
+            k_parts.append(self.sink_k[:, : self.active_sink].float().unsqueeze(0).expand(bsz, -1, -1, -1))
+            v_parts.append(self.sink_v[:, : self.active_sink].float().unsqueeze(0).expand(bsz, -1, -1, -1))
+            bias_parts.append(torch.zeros((self.num_heads, self.active_sink), dtype=torch.float32, device=self.device))
+            pos_parts.append(
+                torch.arange(0, self.active_sink, dtype=torch.float32, device=self.device)
+                .unsqueeze(0)
+                .expand(self.num_heads, self.active_sink)
+            )
+
+        if self.active_atoms > 0:
+            k_parts.append(self.atom_k[:, : self.active_atoms].float().unsqueeze(0).expand(bsz, -1, -1, -1))
+            v_parts.append(self.atom_v[:, : self.active_atoms].float().unsqueeze(0).expand(bsz, -1, -1, -1))
+            if self.config.use_log_count_bias:
+                bias_parts.append(torch.log(self.atom_counts[:, : self.active_atoms].clamp(min=1.0)))
+            else:
+                bias_parts.append(
+                    torch.zeros((self.num_heads, self.active_atoms), dtype=torch.float32, device=self.device)
+                )
+            pos_parts.append(self.atom_pos[:, : self.active_atoms])
+
+        if self.active_frontier > 0:
+            k_parts.append(self.frontier_k[:, : self.active_frontier].float().unsqueeze(0).expand(bsz, -1, -1, -1))
+            v_parts.append(self.frontier_v[:, : self.active_frontier].float().unsqueeze(0).expand(bsz, -1, -1, -1))
+            bias_parts.append(
+                torch.zeros((self.num_heads, self.active_frontier), dtype=torch.float32, device=self.device)
+            )
+            pos_parts.append(self.frontier_pos[:, : self.active_frontier])
+
+        k_parts.append(k_4d.to(device=self.device, dtype=torch.float32))
+        v_parts.append(v_4d.to(device=self.device, dtype=torch.float32))
+        bias_parts.append(torch.zeros((self.num_heads, t_q), dtype=torch.float32, device=self.device))
+        pos_parts.append(
+            torch.arange(
+                self.total_tokens_seen,
+                self.total_tokens_seen + t_q,
+                dtype=torch.float32,
+                device=self.device,
+            )
+            .unsqueeze(0)
+            .expand(self.num_heads, t_q)
+        )
+
+        k_all = torch.cat(k_parts, dim=2)        # [B, H, M_total, D]
+        v_all = torch.cat(v_parts, dim=2)        # [B, H, M_total, D]
+        log_bias = torch.cat(bias_parts, dim=1)  # [H, M_total]
+        pos_all = torch.cat(pos_parts, dim=1)    # [H, M_total]
+
+        if n_rep > 1:
+            k_all = k_all.repeat_interleave(n_rep, dim=1)
+            v_all = v_all.repeat_interleave(n_rep, dim=1)
+            log_bias = log_bias.repeat_interleave(n_rep, dim=0)
+            pos_all = pos_all.repeat_interleave(n_rep, dim=0)
+
+        q_f = q_4d.to(device=self.device, dtype=torch.float32)
+        logits = torch.matmul(q_f, k_all.transpose(-2, -1)) / math.sqrt(float(d_k))
+        logits = logits + log_bias.view(1, q_heads, 1, m_total)
+
+        if query_pos is None:
+            q_p = torch.arange(
+                self.total_tokens_seen,
+                self.total_tokens_seen + t_q,
+                device=self.device,
+                dtype=torch.float32,
+            )
+        elif isinstance(query_pos, int):
+            q_p = torch.arange(query_pos, query_pos + t_q, device=self.device, dtype=torch.float32)
+        else:
+            q_p = query_pos.to(device=self.device, dtype=torch.float32).reshape(t_q)
+
+        causal_mask = pos_all.view(1, q_heads, 1, m_total) > q_p.view(1, 1, t_q, 1)
+        logits = logits.masked_fill(causal_mask, float("-inf"))
+
+        attn_weights = F.softmax(logits, dim=-1)
+        attn_weights = torch.nan_to_num(attn_weights, nan=0.0)
+        out = torch.matmul(attn_weights, v_all).to(device=q.device, dtype=q.dtype)
+        return out.squeeze(0) if squeeze_batch else out
+
+    def exact_bytes(self) -> int:
+        """Deduplicated physical byte footprint of all archive tensors (strictly O(1))."""
+        return _deduplicated_tensor_bytes(
+            (
+                self.sink_k,
+                self.sink_v,
+                self.atom_k,
+                self.atom_v,
+                self.atom_counts,
+                self.atom_pos,
+                self.frontier_k,
+                self.frontier_v,
+                self.frontier_pos,
+            )
+        )
+
+    def to_bytes(self) -> bytes:
+        """Serialize archive to a compact, pickle-free binary payload."""
+        if self.dtype not in _DTYPE_TO_CODE:
+            raise ValueError(f"Unsupported dtype for serialization: {self.dtype}")
+        dtype_code = _DTYPE_TO_CODE[self.dtype]
+        header = struct.pack(
+            _PSWA_HEADER_FMT,
+            _PSWA_MAGIC,
+            _PSWA_VERSION,
+            dtype_code,
+            self.num_heads,
+            self.head_dim,
+            self.config.pin_sink_tokens,
+            self.config.ward_atoms,
+            self.config.frontier_tokens,
+            self.total_tokens_seen,
+            self.active_sink,
+            self.active_atoms,
+            self.active_frontier,
+            float(self.config.sharpness_threshold),
+            float(self.config.carrier_decay),
+            1 if self.config.use_log_count_bias else 0,
+            1 if self.config.use_index_correction else 0,
+        )
+        parts = [
+            header,
+            _tensor_to_raw_bytes(self.sink_k),
+            _tensor_to_raw_bytes(self.sink_v),
+            _tensor_to_raw_bytes(self.atom_k),
+            _tensor_to_raw_bytes(self.atom_v),
+            _tensor_to_raw_bytes(self.atom_counts),
+            _tensor_to_raw_bytes(self.atom_pos),
+            _tensor_to_raw_bytes(self.frontier_k),
+            _tensor_to_raw_bytes(self.frontier_v),
+            _tensor_to_raw_bytes(self.frontier_pos),
+        ]
+        return b"".join(parts)
+
+    @classmethod
+    def from_bytes(
+        cls,
+        data: bytes,
+        device: Union[str, torch.device] = "cpu",
+    ) -> "PinnedSinkWardArchive":
+        """Deserialize archive from bytes produced by `to_bytes()`."""
+        header_size = struct.calcsize(_PSWA_HEADER_FMT)
+        if len(data) < header_size:
+            raise ValueError("Truncated PinnedSinkWardArchive payload")
+        (
+            magic,
+            version,
+            dtype_code,
+            num_heads,
+            head_dim,
+            s_cap,
+            r_cap,
+            f_cap,
+            total_tokens_seen,
+            active_sink,
+            active_atoms,
+            active_frontier,
+            sharpness_threshold,
+            carrier_decay,
+            use_log_count_bias,
+            use_index_correction,
+        ) = struct.unpack(_PSWA_HEADER_FMT, data[:header_size])
+
+        if magic != _PSWA_MAGIC:
+            raise ValueError(f"Invalid PinnedSinkWardArchive magic: {magic!r}")
+        if version != _PSWA_VERSION:
+            raise ValueError(f"Unsupported PinnedSinkWardArchive version: {version}")
+        if dtype_code not in _CODE_TO_DTYPE:
+            raise ValueError(f"Unknown dtype code: {dtype_code}")
+
+        dtype = _CODE_TO_DTYPE[dtype_code]
+        cfg = CrystallizedConfig(
+            frontier_tokens=f_cap,
+            ward_atoms=r_cap,
+            pin_sink_tokens=s_cap,
+            sharpness_threshold=sharpness_threshold,
+            carrier_decay=carrier_decay,
+            use_log_count_bias=bool(use_log_count_bias),
+            use_index_correction=bool(use_index_correction),
+        )
+        archive = cls(num_heads=num_heads, head_dim=head_dim, config=cfg, dtype=dtype, device=device)
+        dev = torch.device(device)
+        view = memoryview(data)
+        off = header_size
+
+        t, off = _raw_bytes_to_tensor(view, off, (num_heads, s_cap, head_dim), dtype)
+        archive.sink_k.copy_(t.to(device=dev))
+        t, off = _raw_bytes_to_tensor(view, off, (num_heads, s_cap, head_dim), dtype)
+        archive.sink_v.copy_(t.to(device=dev))
+
+        t, off = _raw_bytes_to_tensor(view, off, (num_heads, r_cap, head_dim), dtype)
+        archive.atom_k.copy_(t.to(device=dev))
+        t, off = _raw_bytes_to_tensor(view, off, (num_heads, r_cap, head_dim), dtype)
+        archive.atom_v.copy_(t.to(device=dev))
+        t, off = _raw_bytes_to_tensor(view, off, (num_heads, r_cap), torch.float32)
+        archive.atom_counts.copy_(t.to(device=dev))
+        t, off = _raw_bytes_to_tensor(view, off, (num_heads, r_cap), torch.float32)
+        archive.atom_pos.copy_(t.to(device=dev))
+
+        t, off = _raw_bytes_to_tensor(view, off, (num_heads, f_cap, head_dim), dtype)
+        archive.frontier_k.copy_(t.to(device=dev))
+        t, off = _raw_bytes_to_tensor(view, off, (num_heads, f_cap, head_dim), dtype)
+        archive.frontier_v.copy_(t.to(device=dev))
+        t, off = _raw_bytes_to_tensor(view, off, (num_heads, f_cap), torch.float32)
+        archive.frontier_pos.copy_(t.to(device=dev))
+
+        archive.total_tokens_seen = int(total_tokens_seen)
+        archive.active_sink = int(active_sink)
+        archive.active_atoms = int(active_atoms)
+        archive.active_frontier = int(active_frontier)
+        return archive
+
+
+# ---------------------------------------------------------------------------
+# 5. Layer & Model State + Hybrid Model Prefill Helper
+# ---------------------------------------------------------------------------
+
+
+class CrystallizedAttentionLayerState:
+    """Combines `PinnedSinkWardArchive` (sharp heads) and `FixedStateCarrier` (diffuse heads)
+    for a single full-attention layer (supports both MHA and GQA).
+    """
+
+    def __init__(
+        self,
+        layer_idx: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        sharp_kv_heads: Sequence[int],
+        diffuse_kv_heads: Sequence[int],
+        config: Optional[CrystallizedConfig] = None,
+        dtype: torch.dtype = torch.float32,
+        device: Union[str, torch.device] = "cpu",
+    ) -> None:
+        if num_heads % num_kv_heads != 0:
+            raise ValueError(f"num_heads ({num_heads}) must be divisible by num_kv_heads ({num_kv_heads})")
+        self.layer_idx = int(layer_idx)
+        self.num_heads = int(num_heads)
+        self.num_kv_heads = int(num_kv_heads)
+        self.n_rep = self.num_heads // self.num_kv_heads
+        self.head_dim = int(head_dim)
+        self.config = config or CrystallizedConfig()
+        self.dtype = dtype
+        self.device = torch.device(device)
+
+        self.sharp_kv_heads: List[int] = sorted(int(h) for h in sharp_kv_heads)
+        self.diffuse_kv_heads: List[int] = sorted(int(h) for h in diffuse_kv_heads)
+        if sorted(self.sharp_kv_heads + self.diffuse_kv_heads) != list(range(self.num_kv_heads)):
+            raise ValueError(
+                f"sharp_kv_heads ({self.sharp_kv_heads}) and diffuse_kv_heads ({self.diffuse_kv_heads}) "
+                f"must partition range({self.num_kv_heads})"
+            )
+
+        self.sharp_q_heads: List[int] = [
+            kv_h * self.n_rep + r for kv_h in self.sharp_kv_heads for r in range(self.n_rep)
+        ]
+        self.diffuse_q_heads: List[int] = [
+            kv_h * self.n_rep + r for kv_h in self.diffuse_kv_heads for r in range(self.n_rep)
+        ]
+
+        self.ward_archive: Optional[PinnedSinkWardArchive] = (
+            PinnedSinkWardArchive(
+                num_heads=len(self.sharp_kv_heads),
+                head_dim=self.head_dim,
+                config=self.config,
+                dtype=dtype,
+                device=self.device,
+            )
+            if len(self.sharp_kv_heads) > 0
+            else None
+        )
+        self.carrier: Optional[FixedStateCarrier] = (
+            FixedStateCarrier(
+                num_heads=len(self.diffuse_kv_heads),
+                head_dim=self.head_dim,
+                value_dim=self.head_dim,
+                config=self.config,
+                dtype=dtype,
+                device=self.device,
+            )
+            if len(self.diffuse_kv_heads) > 0
+            else None
+        )
+
+    @property
+    def total_tokens_seen(self) -> int:
+        if self.ward_archive is not None:
+            return self.ward_archive.total_tokens_seen
+        if self.carrier is not None:
+            return self.carrier.total_tokens_seen
+        return 0
+
+    @torch.no_grad()
+    def update(self, k_new: torch.Tensor, v_new: torch.Tensor) -> None:
+        """Stream new KV chunk `[H_kv, T, D]` or `[1, H_kv, T, D]` into sharp & diffuse states."""
+        k_in, v_in = _normalize_kv_input(k_new, v_new, self.num_kv_heads, self.head_dim, self.head_dim)
+        if self.ward_archive is not None:
+            idx = torch.tensor(self.sharp_kv_heads, dtype=torch.long, device=k_in.device)
+            self.ward_archive.update(k_in.index_select(0, idx), v_in.index_select(0, idx))
+        if self.carrier is not None:
+            idx = torch.tensor(self.diffuse_kv_heads, dtype=torch.long, device=k_in.device)
+            self.carrier.update(k_in.index_select(0, idx), v_in.index_select(0, idx))
+
+    def attend(
+        self,
+        q: torch.Tensor,
+        query_pos: Optional[Union[int, torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        """Attend queries `[H_q, T_q, D]` or `[B, H_q, T_q, D]` using partitioned head states."""
+        squeeze_batch = False
+        if q.ndim == 3:
+            q_4d = q.unsqueeze(0)
+            squeeze_batch = True
+        elif q.ndim == 4:
+            q_4d = q
+        else:
+            raise ValueError(f"Expected 3D or 4D query tensor, got shape {tuple(q.shape)}")
+
+        bsz, q_heads, t_q, d_k = q_4d.shape
+        if q_heads != self.num_heads or d_k != self.head_dim:
+            raise ValueError(
+                f"Expected query shape [B, {self.num_heads}, T, {self.head_dim}], got {tuple(q_4d.shape)}"
+            )
+
+        out = torch.empty_like(q_4d)
+        if self.ward_archive is not None:
+            s_idx = torch.tensor(self.sharp_q_heads, dtype=torch.long, device=q_4d.device)
+            s_out = self.ward_archive.attend(q_4d.index_select(1, s_idx), query_pos=query_pos)
+            out[:, self.sharp_q_heads, :, :] = s_out
+        if self.carrier is not None:
+            d_idx = torch.tensor(self.diffuse_q_heads, dtype=torch.long, device=q_4d.device)
+            d_out = self.carrier.attend(q_4d.index_select(1, d_idx), query_pos=query_pos)
+            out[:, self.diffuse_q_heads, :, :] = d_out
+
+        return out.squeeze(0) if squeeze_batch else out
+
+    def attend_with_query_kv(
+        self,
+        q: torch.Tensor,
+        k_q: torch.Tensor,
+        v_q: torch.Tensor,
+        query_pos: Optional[Union[int, torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        """Attend queries causally over `[past_layer_state | current_query_kv]` WITHOUT mutating state."""
+        squeeze_batch = False
+        if q.ndim == 3:
+            q_4d = q.unsqueeze(0)
+            squeeze_batch = True
+        elif q.ndim == 4:
+            q_4d = q
+        else:
+            raise ValueError(f"Expected 3D or 4D query tensor, got shape {tuple(q.shape)}")
+
+        k_4d = k_q.unsqueeze(0) if k_q.ndim == 3 else k_q
+        v_4d = v_q.unsqueeze(0) if v_q.ndim == 3 else v_q
+        if k_4d.ndim != 4 or v_4d.ndim != 4:
+            raise ValueError(
+                f"Expected 3D or 4D query KV tensors, got k_q={tuple(k_q.shape)}, v_q={tuple(v_q.shape)}"
+            )
+
+        bsz, q_heads, t_q, d_k = q_4d.shape
+        if q_heads != self.num_heads or d_k != self.head_dim:
+            raise ValueError(
+                f"Expected query shape [B, {self.num_heads}, T, {self.head_dim}], got {tuple(q_4d.shape)}"
+            )
+        if k_4d.shape != (bsz, self.num_kv_heads, t_q, self.head_dim):
+            raise ValueError(
+                f"Expected k_q shape {(bsz, self.num_kv_heads, t_q, self.head_dim)}, got {tuple(k_4d.shape)}"
+            )
+        if v_4d.shape != (bsz, self.num_kv_heads, t_q, self.head_dim):
+            raise ValueError(
+                f"Expected v_q shape {(bsz, self.num_kv_heads, t_q, self.head_dim)}, got {tuple(v_4d.shape)}"
+            )
+
+        out = torch.empty_like(q_4d)
+        if self.ward_archive is not None:
+            s_q_idx = torch.tensor(self.sharp_q_heads, dtype=torch.long, device=q_4d.device)
+            s_kv_idx = torch.tensor(self.sharp_kv_heads, dtype=torch.long, device=k_4d.device)
+            s_out = self.ward_archive.attend_with_query_kv(
+                q_4d.index_select(1, s_q_idx),
+                k_4d.index_select(1, s_kv_idx),
+                v_4d.index_select(1, s_kv_idx),
+                query_pos=query_pos,
+            )
+            out[:, self.sharp_q_heads, :, :] = s_out
+        if self.carrier is not None:
+            d_q_idx = torch.tensor(self.diffuse_q_heads, dtype=torch.long, device=q_4d.device)
+            d_kv_idx = torch.tensor(self.diffuse_kv_heads, dtype=torch.long, device=k_4d.device)
+            d_out = self.carrier.attend_with_query_kv(
+                q_4d.index_select(1, d_q_idx),
+                k_4d.index_select(1, d_kv_idx),
+                v_4d.index_select(1, d_kv_idx),
+                query_pos=query_pos,
+            )
+            out[:, self.diffuse_q_heads, :, :] = d_out
+
+        return out.squeeze(0) if squeeze_batch else out
+
+    def exact_bytes(self) -> int:
+        """Deduplicated physical bytes for this layer's crystallized state (strictly O(1))."""
+        total = 0
+        if self.ward_archive is not None:
+            total += self.ward_archive.exact_bytes()
+        if self.carrier is not None:
+            total += self.carrier.exact_bytes()
+        return total
+
+
+@dataclass
+class CrystallizedModelState:
+    """Strictly O(1) full-model state for a hybrid recurrent + full-attention model."""
+
+    config: CrystallizedConfig
+    full_attn_layers: Dict[int, CrystallizedAttentionLayerState] = field(default_factory=dict)
+    linear_attn_states: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+    head_reports: Dict[int, HeadSharpnessReport] = field(default_factory=dict)
+    total_tokens_seen: int = 0
+    last_logits: Optional[torch.Tensor] = None
+
+    def full_attention_bytes(self) -> int:
+        return sum(layer.exact_bytes() for layer in self.full_attn_layers.values())
+
+    def linear_attention_bytes(self) -> int:
+        tensors: List[torch.Tensor] = []
+        for s0, s1 in self.linear_attn_states.values():
+            tensors.append(s0)
+            tensors.append(s1)
+        return _deduplicated_tensor_bytes(tensors)
+
+    def exact_bytes(self) -> int:
+        """Total deduplicated physical byte footprint (strictly O(1) w.r.t. sequence length L)."""
+        return self.full_attention_bytes() + self.linear_attention_bytes()
+
+
+def _partition_kv_heads_from_report(
+    report: HeadSharpnessReport, num_heads: int, num_kv_heads: int
+) -> Tuple[List[int], List[int]]:
+    """Map query-head sharpness classification to KV-head groups (conservative: sharp if any Q head is sharp)."""
+    n_rep = num_heads // num_kv_heads
+    sharp_q = set(report.sharp_head_indices)
+    sharp_kv: List[int] = []
+    diffuse_kv: List[int] = []
+    for kv_h in range(num_kv_heads):
+        q_group = range(kv_h * n_rep, (kv_h + 1) * n_rep)
+        if any(qh in sharp_q for qh in q_group):
+            sharp_kv.append(kv_h)
+        else:
+            diffuse_kv.append(kv_h)
+    return sharp_kv, diffuse_kv
+
+
+@torch.no_grad()
+def crystallize_model_prefill(
+    model: nn.Module,
+    token_ids: torch.Tensor,
+    config: Optional[CrystallizedConfig] = None,
+    chunk_size: int = 128,
+) -> CrystallizedModelState:
+    """Stream `token_ids` through a hybrid model (`Qwen4HybridMiniModel`) with zero gradients
+    and strictly O(1) constant memory regardless of sequence length `L`.
+
+    - Linear-attention (`GatedDeltaNetAttention`) layers carry their fixed-shape
+      recurrent state `[1, H, d_h, d_h]`.
+    - Full-attention (`GQAAttention`) layers classify heads on the first chunk via
+      `classify_head_sharpness` and maintain `CrystallizedAttentionLayerState`
+      (`PinnedSinkWardArchive` for sharp heads, `FixedStateCarrier` for diffuse heads).
+    """
+    cfg = config or CrystallizedConfig()
+    if token_ids.ndim == 1:
+        ids = token_ids.unsqueeze(0)
+    elif token_ids.ndim == 2:
+        if token_ids.shape[0] != 1:
+            raise ValueError(f"crystallize_model_prefill supports batch size 1, got {tuple(token_ids.shape)}")
+        ids = token_ids
+    else:
+        raise ValueError(f"Expected 1D [L] or 2D [1, L] token_ids, got {tuple(token_ids.shape)}")
+
+    if not hasattr(model, "embed_tokens") or not hasattr(model, "layers"):
+        raise ValueError("Model must expose `embed_tokens`, `layers`, `norm`, and `lm_head` (e.g. Qwen4HybridMiniModel)")
+
+    param_ref = next(model.parameters())
+    model_device = param_ref.device
+    model_dtype = param_ref.dtype
+    ids = ids.to(device=model_device)
+
+    total_len = int(ids.shape[1])
+    step = max(1, int(chunk_size))
+    if cfg.frontier_tokens > 0:
+        step = min(step, cfg.frontier_tokens)
+
+    state = CrystallizedModelState(config=cfg)
+    last_token_logits: Optional[torch.Tensor] = None
+
+    for pos_offset in range(0, total_len, step):
+        chunk = ids[:, pos_offset : pos_offset + step]
+        c_len = int(chunk.shape[1])
+        x = model.embed_tokens(chunk)  # [1, C, D]
+        q_pos = torch.arange(pos_offset, pos_offset + c_len, device=model_device, dtype=torch.float32)
+
+        for idx, layer in enumerate(model.layers):
+            h = layer.input_layernorm(x)
+            if getattr(layer, "self_attn", None) is not None:
+                attn = layer.self_attn
+                bsz, seq_len, _ = h.shape
+                q = attn.q_proj(h).view(bsz, seq_len, attn.n_heads, attn.head_dim).transpose(1, 2)
+                k = attn.k_proj(h).view(bsz, seq_len, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
+                v = attn.v_proj(h).view(bsz, seq_len, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
+
+                q = _apply_rope(q, pos_offset, attn.rope_theta)
+                k = _apply_rope(k, pos_offset, attn.rope_theta)
+
+                if idx not in state.full_attn_layers:
+                    report = classify_head_sharpness(
+                        q,
+                        k,
+                        sharpness_threshold=cfg.sharpness_threshold,
+                        top1_mass_threshold=cfg.top1_mass_threshold,
+                    )
+                    state.head_reports[idx] = report
+                    sharp_kv, diffuse_kv = _partition_kv_heads_from_report(
+                        report, attn.n_heads, attn.n_kv_heads
+                    )
+                    state.full_attn_layers[idx] = CrystallizedAttentionLayerState(
+                        layer_idx=idx,
+                        num_heads=attn.n_heads,
+                        num_kv_heads=attn.n_kv_heads,
+                        head_dim=attn.head_dim,
+                        sharp_kv_heads=sharp_kv,
+                        diffuse_kv_heads=diffuse_kv,
+                        config=cfg,
+                        dtype=model_dtype,
+                        device=model_device,
+                    )
+
+                layer_state = state.full_attn_layers[idx]
+                layer_state.update(k, v)
+                attn_heads = layer_state.attend(q, query_pos=q_pos)
+                attn_flat = attn_heads.transpose(1, 2).contiguous().view(bsz, seq_len, attn.n_heads * attn.head_dim)
+                attn_out = attn.o_proj(attn_flat)
+            else:
+                linear_attn = layer.linear_attn
+                attn_out, present_state = linear_attn(
+                    h,
+                    past_kv=state.linear_attn_states.get(idx),
+                    pos_offset=pos_offset,
+                )
+                state.linear_attn_states[idx] = (
+                    present_state[0].detach().contiguous().clone(),
+                    present_state[1].detach().contiguous().clone(),
+                )
+
+            x = x + attn_out
+            x = x + layer.mlp(layer.post_attention_layernorm(x))
+
+        # Keep only the final token's logits so state stays strictly O(1)
+        last_h = model.norm(x[:, -1:, :])
+        last_token_logits = model.lm_head(last_h).detach()
+
+    state.total_tokens_seen = total_len
+    state.last_logits = last_token_logits
+    return state
+
+
+@torch.no_grad()
+def crystallize_model_query(
+    model: nn.Module,
+    state: CrystallizedModelState,
+    query_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Run a non-mutating forward pass over `query_ids` against a crystallized `state`.
+
+    Starts at `pos_offset = state.total_tokens_seen`, uses `layer_state.attend_with_query_kv(...)`
+    on full-attention layers, and passes `past_kv=state.linear_attn_states.get(idx)` without
+    overwriting `state.linear_attn_states[idx]` on linear-attention layers.
+
+    Returns:
+        logits tensor of shape `[1, Q, V]`.
+    """
+    if query_ids.ndim == 1:
+        ids = query_ids.unsqueeze(0)
+    elif query_ids.ndim == 2:
+        if query_ids.shape[0] != 1:
+            raise ValueError(f"crystallize_model_query supports batch size 1, got {tuple(query_ids.shape)}")
+        ids = query_ids
+    else:
+        raise ValueError(f"Expected 1D [Q] or 2D [1, Q] query_ids, got {tuple(query_ids.shape)}")
+
+    if not hasattr(model, "embed_tokens") or not hasattr(model, "layers"):
+        raise ValueError("Model must expose `embed_tokens`, `layers`, `norm`, and `lm_head` (e.g. Qwen4HybridMiniModel)")
+
+    param_ref = next(model.parameters())
+    model_device = param_ref.device
+    ids = ids.to(device=model_device)
+
+    pos_offset = int(state.total_tokens_seen)
+    q_len = int(ids.shape[1])
+    x = model.embed_tokens(ids)  # [1, Q, D]
+    q_pos = torch.arange(pos_offset, pos_offset + q_len, device=model_device, dtype=torch.float32)
+
+    for idx, layer in enumerate(model.layers):
+        h = layer.input_layernorm(x)
+        if getattr(layer, "self_attn", None) is not None:
+            attn = layer.self_attn
+            layer_state = state.full_attn_layers.get(idx)
+            if layer_state is not None:
+                bsz, seq_len, _ = h.shape
+                q = attn.q_proj(h).view(bsz, seq_len, attn.n_heads, attn.head_dim).transpose(1, 2)
+                k = attn.k_proj(h).view(bsz, seq_len, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
+                v = attn.v_proj(h).view(bsz, seq_len, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
+
+                q = _apply_rope(q, pos_offset, attn.rope_theta)
+                k = _apply_rope(k, pos_offset, attn.rope_theta)
+
+                attn_heads = layer_state.attend_with_query_kv(q, k, v, query_pos=q_pos)
+                attn_flat = attn_heads.transpose(1, 2).contiguous().view(bsz, seq_len, attn.n_heads * attn.head_dim)
+                attn_out = attn.o_proj(attn_flat)
+            else:
+                attn_out, _ = attn(h, past_kv=None, pos_offset=pos_offset)
+        else:
+            linear_attn = layer.linear_attn
+            attn_out, _ = linear_attn(
+                h,
+                past_kv=state.linear_attn_states.get(idx),
+                pos_offset=pos_offset,
+            )
+
+        x = x + attn_out
+        x = x + layer.mlp(layer.post_attention_layernorm(x))
+
+    logits = model.lm_head(model.norm(x)).detach()
+    return logits

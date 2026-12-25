@@ -15,21 +15,32 @@ import hmac
 import json
 import struct
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 
 from .config import CLSV2Config
+from .crystallized import (
+    CrystallizedConfig,
+    CrystallizedModelState,
+    crystallize_model_prefill,
+    crystallize_model_query,
+)
 from .hippocampus import HippocampusEpisodicStore, PackedHippocampus, SessionKVCache
 from .model_compat import infer_vocab_size, model_forward
-from .neocortex import NeocortexFastWeights, PackedNeocortex, enforce_fp32_routers
+from .neocortex import (
+    NeocortexFastWeights,
+    PackedNeocortex,
+    enforce_fp32_routers,
+    resolve_adapter_modules,
+)
 from .router import AmbientSurprisalRouter
 from .spill_boundary import SpillDecision
 
 _SER_MAGIC = b"CLSV2REG"
-_SER_VERSION = 1
+_SER_VERSION = 2
 
 
 def _hash_repo_id(repo_id: Optional[str]) -> bytes:
@@ -37,18 +48,53 @@ def _hash_repo_id(repo_id: Optional[str]) -> bytes:
     return hashlib.sha256(raw).digest()
 
 
+def _serialize_cfg_meta(config: CLSV2Config, meta: Dict[str, float]) -> Tuple[bytes, bytes]:
+    """Deterministically serialize all CLSV2Config fields (excluding isolation_hmac_key) and meta."""
+    cfg_dict: Dict[str, Any] = {}
+    for f in fields(config):
+        if f.name == "isolation_hmac_key":
+            continue
+        val = getattr(config, f.name)
+        if isinstance(val, tuple):
+            val = list(val)
+        cfg_dict[f.name] = val
+    cfg_blob = json.dumps(cfg_dict, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    meta_blob = json.dumps(meta, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return cfg_blob, meta_blob
+
+
 def _compute_isolation_tag(
     repo_id_hash: bytes,
     neocortex_blob: bytes,
     hippocampus_blob: bytes,
     hmac_key: bytes,
+    cfg_blob: bytes = b"",
+    meta_blob: bytes = b"",
+    version: int = _SER_VERSION,
 ) -> bytes:
     mac = hmac.new(hmac_key, digestmod=hashlib.sha256)
     mac.update(_SER_MAGIC)
-    mac.update(repo_id_hash)
-    mac.update(struct.pack("<II", len(neocortex_blob), len(hippocampus_blob)))
-    mac.update(neocortex_blob)
-    mac.update(hippocampus_blob)
+    if version >= 2:
+        mac.update(struct.pack("<I", version))
+        mac.update(repo_id_hash)
+        mac.update(
+            struct.pack(
+                "<IIII",
+                len(cfg_blob),
+                len(meta_blob),
+                len(neocortex_blob),
+                len(hippocampus_blob),
+            )
+        )
+        mac.update(cfg_blob)
+        mac.update(meta_blob)
+        mac.update(neocortex_blob)
+        mac.update(hippocampus_blob)
+    else:
+        mac.update(repo_id_hash)
+        mac.update(struct.pack("<II", len(neocortex_blob), len(hippocampus_blob)))
+        mac.update(neocortex_blob)
+        mac.update(hippocampus_blob)
     return mac.digest()
 
 
@@ -153,39 +199,37 @@ class CLSV2Register:
         exp_hash = _hash_repo_id(expected_repo_id)
         if not hmac.compare_digest(self.repo_id_hash, exp_hash):
             return False
+        cfg_blob, meta_blob = _serialize_cfg_meta(self.config, self.meta)
         neo_blob = self.neocortex.to_bytes()
         hip_blob = self.hippocampus.to_bytes()
-        expected_tag = _compute_isolation_tag(exp_hash, neo_blob, hip_blob, key)
+        expected_tag = _compute_isolation_tag(
+            exp_hash,
+            neo_blob,
+            hip_blob,
+            key,
+            cfg_blob=cfg_blob,
+            meta_blob=meta_blob,
+            version=_SER_VERSION,
+        )
         return hmac.compare_digest(self.isolation_tag, expected_tag)
 
     def serialize(self, hmac_key: Optional[bytes] = None) -> bytes:
         """Serialize register with strict per-repo HMAC-SHA256 authentication tag."""
         key = hmac_key if hmac_key is not None else self.config.isolation_hmac_key
-        cfg_dict = {
-            "budget_bytes": self.config.budget_bytes,
-            "hippocampus_max_fraction": self.config.hippocampus_max_fraction,
-            "tau_noise_bpb": self.config.tau_noise_bpb,
-            "bloom_bytes": self.config.bloom_bytes,
-            "bloom_saturation_threshold": self.config.bloom_saturation_threshold,
-            "lora_targets": list(self.config.lora_targets),
-            "fp32_router_guard": self.config.fp32_router_guard,
-            "ttt_steps": self.config.ttt_steps,
-            "window_span_bytes": self.config.window_span_bytes,
-            "session_cache_kv": self.config.session_cache_kv,
-            "kv_quant_bits": self.config.kv_quant_bits,
-            "max_hippocampus_tokens": self.config.max_hippocampus_tokens,
-            "max_episodic_spans": self.config.max_episodic_spans,
-            "bloom_num_hashes": self.config.bloom_num_hashes,
-            "excess_bits_spill_threshold": self.config.excess_bits_spill_threshold,
-            "noise_dominant_threshold": self.config.noise_dominant_threshold,
-        }
-        cfg_blob = json.dumps(cfg_dict, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        meta_blob = json.dumps(self.meta, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        cfg_blob, meta_blob = _serialize_cfg_meta(self.config, self.meta)
         repo_blob = (self.repo_id or "").encode("utf-8")[:256]
         neo_blob = self.neocortex.to_bytes()
         hip_blob = self.hippocampus.to_bytes()
 
-        tag = _compute_isolation_tag(self.repo_id_hash, neo_blob, hip_blob, key)
+        tag = _compute_isolation_tag(
+            self.repo_id_hash,
+            neo_blob,
+            hip_blob,
+            key,
+            cfg_blob=cfg_blob,
+            meta_blob=meta_blob,
+            version=_SER_VERSION,
+        )
         header = struct.pack(
             "<8sI32s32sIIIII",
             _SER_MAGIC,
@@ -224,7 +268,7 @@ class CLSV2Register:
             hip_len,
         ) = struct.unpack_from("<8sI32s32sIIIII", data, 0)
 
-        if magic != _SER_MAGIC or version != _SER_VERSION:
+        if magic != _SER_MAGIC or version not in (1, _SER_VERSION):
             raise ValueError(f"Invalid CLSV2Register header: magic={magic!r}, version={version}")
 
         pos = hdr_size
@@ -242,14 +286,18 @@ class CLSV2Register:
         if pos != len(data):
             raise ValueError("Corrupt CLSV2Register byte length")
 
-        cfg_dict = json.loads(cfg_blob.decode("utf-8"))
-        cfg_dict["lora_targets"] = tuple(cfg_dict["lora_targets"])
         key = hmac_key if hmac_key is not None else CLSV2Config().isolation_hmac_key
-        cfg_dict["isolation_hmac_key"] = key
-        config = CLSV2Config(**cfg_dict)
 
-        # Verify HMAC integrity first
-        expected_tag = _compute_isolation_tag(repo_id_hash, neo_blob, hip_blob, key)
+        # Verify HMAC integrity first (before parsing untrusted JSON payloads)
+        expected_tag = _compute_isolation_tag(
+            repo_id_hash,
+            neo_blob,
+            hip_blob,
+            key,
+            cfg_blob=cfg_blob,
+            meta_blob=meta_blob,
+            version=version,
+        )
         if not hmac.compare_digest(tag, expected_tag):
             raise ValueError("CLSV2Register HMAC integrity/isolation verification failed")
 
@@ -259,10 +307,31 @@ class CLSV2Register:
             if not hmac.compare_digest(repo_id_hash, exp_hash):
                 raise ValueError("CLSV2Register cross-repo isolation mismatch")
 
+        cfg_dict = json.loads(cfg_blob.decode("utf-8"))
+        if "lora_targets" in cfg_dict and isinstance(cfg_dict["lora_targets"], list):
+            cfg_dict["lora_targets"] = tuple(cfg_dict["lora_targets"])
+        valid_fields = {f.name for f in fields(CLSV2Config) if f.name != "isolation_hmac_key"}
+        filtered_cfg = {k: v for k, v in cfg_dict.items() if k in valid_fields}
+        filtered_cfg["isolation_hmac_key"] = key
+        config = CLSV2Config(**filtered_cfg)
+
         repo_id = repo_blob.decode("utf-8") if repo_len > 0 else None
         meta = json.loads(meta_blob.decode("utf-8"))
         neo = PackedNeocortex.from_bytes(neo_blob)
         hip = PackedHippocampus.from_bytes(hip_blob)
+
+        # Upgrade verified v1 registers to v2 isolation_tag so verify_isolation()/serialize() agree
+        if version == 1:
+            v2_cfg_blob, v2_meta_blob = _serialize_cfg_meta(config, meta)
+            tag = _compute_isolation_tag(
+                repo_id_hash,
+                neo_blob,
+                hip_blob,
+                key,
+                cfg_blob=v2_cfg_blob,
+                meta_blob=v2_meta_blob,
+                version=_SER_VERSION,
+            )
 
         return cls(
             config=config,
@@ -292,6 +361,8 @@ class CLSV2Session:
     materialization_count: int = 1
     hippocampus_prefill_calls: int = 1
     query_count: int = 0
+    resolved_modules: Optional[Dict[str, nn.Module]] = None
+    crystallized_state: Optional[Any] = None
 
     @property
     def repo_id(self) -> Optional[str]:
@@ -389,14 +460,6 @@ class CLSV2Engine:
             vocab_size=vocab_size,
         )
 
-        # Cryptographic per-repo isolation binding
-        repo_hash = _hash_repo_id(repo_id)
-        neo_blob = packed_neo.to_bytes()
-        hip_blob = packed_hip.to_bytes()
-        iso_tag = _compute_isolation_tag(
-            repo_hash, neo_blob, hip_blob, self.config.isolation_hmac_key
-        )
-
         prefill_ms = (time.perf_counter() - t0) * 1000.0
         total_flops = float(profile.flops + neo_stats.get("neocortex_flops", 0.0))
 
@@ -418,6 +481,21 @@ class CLSV2Engine:
             "lora_rank": float(neo_stats.get("lora_rank", 0.0)),
             "lora_target_count": float(neo_stats.get("lora_target_count", 0.0)),
         }
+
+        # Cryptographic per-repo isolation binding (v2 authenticates cfg + meta + neo + hip)
+        repo_hash = _hash_repo_id(repo_id)
+        cfg_blob, meta_blob = _serialize_cfg_meta(self.config, meta)
+        neo_blob = packed_neo.to_bytes()
+        hip_blob = packed_hip.to_bytes()
+        iso_tag = _compute_isolation_tag(
+            repo_hash,
+            neo_blob,
+            hip_blob,
+            self.config.isolation_hmac_key,
+            cfg_blob=cfg_blob,
+            meta_blob=meta_blob,
+            version=_SER_VERSION,
+        )
 
         register = CLSV2Register(
             config=self.config,
@@ -506,14 +584,6 @@ class CLSV2Engine:
             vocab_size=vocab_size,
         )
 
-        repo_id = base_register.repo_id
-        repo_hash = base_register.repo_id_hash
-        neo_blob = packed_neo.to_bytes()
-        hip_blob = packed_hip.to_bytes()
-        iso_tag = _compute_isolation_tag(
-            repo_hash, neo_blob, hip_blob, self.config.isolation_hmac_key
-        )
-
         update_ms = (time.perf_counter() - t0) * 1000.0
         diff_flops = float(diff_profile.flops + neo_stats.get("neocortex_flops", 0.0))
 
@@ -537,6 +607,21 @@ class CLSV2Engine:
                 neo_stats.get("lora_target_count", prev_meta.get("lora_target_count", 0.0))
             ),
         }
+
+        repo_id = base_register.repo_id
+        repo_hash = base_register.repo_id_hash
+        cfg_blob, meta_blob = _serialize_cfg_meta(self.config, meta)
+        neo_blob = packed_neo.to_bytes()
+        hip_blob = packed_hip.to_bytes()
+        iso_tag = _compute_isolation_tag(
+            repo_hash,
+            neo_blob,
+            hip_blob,
+            self.config.isolation_hmac_key,
+            cfg_blob=cfg_blob,
+            meta_blob=meta_blob,
+            version=_SER_VERSION,
+        )
 
         updated = CLSV2Register(
             config=self.config,
@@ -581,9 +666,12 @@ class CLSV2Engine:
         # Unpack Neocortex Delta W once (match CUDA bf16 compute dtype to avoid per-hook casts)
         adapter_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
         adapters = register.neocortex.unpack(device=device, dtype=adapter_dtype)
+        resolved_modules = resolve_adapter_modules(model, adapters.keys())
 
         # Run ONE forward pass over bounded Hippocampus tokens with Delta W applied -> INT4/INT8 KV
-        with self.neocortex.apply_adapters(model, adapters, scale=1.0):
+        with self.neocortex.apply_adapters(
+            model, adapters, scale=1.0, resolved_modules=resolved_modules
+        ):
             if device.type == "cuda":
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     session_kv = self.hippocampus.materialize_session_kv(
@@ -611,6 +699,7 @@ class CLSV2Engine:
             materialization_count=1,
             hippocampus_prefill_calls=prefill_calls,
             query_count=0,
+            resolved_modules=resolved_modules,
         )
 
     @torch.no_grad()
@@ -641,7 +730,12 @@ class CLSV2Engine:
                 used_kv_cache = True
                 pos_offset = session.hippocampus_token_count
 
-        with self.neocortex.apply_adapters(model, session.neocortex_adapters, scale=1.0):
+        with self.neocortex.apply_adapters(
+            model,
+            session.neocortex_adapters,
+            scale=1.0,
+            resolved_modules=session.resolved_modules,
+        ):
             if device.type == "cuda":
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     logits, _, _ = model_forward(
@@ -674,3 +768,49 @@ class CLSV2Engine:
             session_hit_index=session.query_count,
             repo_id=session.repo_id,
         )
+
+    @torch.no_grad()
+    def prefill_crystallized(
+        self,
+        model: nn.Module,
+        token_ids: torch.Tensor,
+        crystallized_config: Optional[CrystallizedConfig] = None,
+        chunk_size: Optional[int] = None,
+    ) -> CrystallizedModelState:
+        """Zero-gradient, strictly O(1) Crystallized Attention streaming prefill."""
+        if self.config.fp32_router_guard:
+            enforce_fp32_routers(model, strict=False)
+
+        cfg = crystallized_config
+        if cfg is None:
+            cfg = CrystallizedConfig(
+                frontier_tokens=self.config.crystallized_frontier_tokens,
+                ward_atoms=self.config.crystallized_ward_atoms,
+                pin_sink_tokens=self.config.pin_sink_tokens,
+                sharpness_threshold=self.config.crystallized_sharpness_threshold,
+            )
+
+        eff_chunk_size = int(self.config.chunk_size if chunk_size is None else chunk_size)
+        return crystallize_model_prefill(
+            model=model,
+            token_ids=token_ids,
+            config=cfg,
+            chunk_size=eff_chunk_size,
+        )
+
+    @torch.no_grad()
+    def query_crystallized(
+        self,
+        model: nn.Module,
+        state: CrystallizedModelState,
+        query_ids: torch.Tensor,
+    ) -> Tuple[torch.Tensor, float]:
+        """Serve a non-mutating query against a `CrystallizedModelState`, returning `(logits, query_ms)`."""
+        t0 = time.perf_counter()
+        logits = crystallize_model_query(
+            model=model,
+            state=state,
+            query_ids=query_ids,
+        )
+        query_ms = (time.perf_counter() - t0) * 1000.0
+        return logits, query_ms

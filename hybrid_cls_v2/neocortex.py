@@ -19,7 +19,7 @@ import math
 import struct
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -276,6 +276,9 @@ def plan_neocortex_budget(
     )
 
 
+_HAS_FP8_E4M3FN: bool = hasattr(torch, "float8_e4m3fn")
+
+
 def _quantize_int8_sym(t: torch.Tensor) -> Tuple[torch.Tensor, float]:
     tf = t.detach().float()
     max_abs = float(tf.abs().max().item())
@@ -284,6 +287,20 @@ def _quantize_int8_sym(t: torch.Tensor) -> Tuple[torch.Tensor, float]:
     scale = max_abs / 127.0
     q = torch.clamp(torch.round(tf / scale), -127.0, 127.0).to(torch.int8)
     return q.contiguous(), scale
+
+
+def _quantize_fp8_sym(t: torch.Tensor) -> Tuple[torch.Tensor, float]:
+    """Symmetric per-tensor FP8 E4M3FN quantization stored as raw uint8 bytes (1 byte/elem)."""
+    if not _HAS_FP8_E4M3FN:
+        return _quantize_int8_sym(t)
+    tf = t.detach().float()
+    max_abs = float(tf.abs().max().item())
+    if max_abs < 1e-12:
+        return torch.zeros_like(tf, dtype=torch.uint8), 1.0
+    fp8_max = float(torch.finfo(torch.float8_e4m3fn).max)
+    scale = max_abs / fp8_max
+    q_fp8 = torch.clamp(tf / scale, -fp8_max, fp8_max).to(torch.float8_e4m3fn)
+    return q_fp8.view(torch.uint8).contiguous(), scale
 
 
 @dataclass
@@ -295,7 +312,7 @@ class PackedNeocortex:
     """
 
     plan: NeocortexBudgetPlan
-    q_weights: torch.Tensor  # uint8/int8 flat [total_elems]
+    q_weights: torch.Tensor  # uint8 (fp8 raw bytes) or int8 flat [total_elems]
     scales: torch.Tensor     # float32 [2 * n_targets]
     is_zero: bool = False
 
@@ -318,16 +335,37 @@ class PackedNeocortex:
         offset = 0
         flat = self.q_weights
         scales = self.scales
+        use_fp8 = (
+            self.plan.dtype == "fp8"
+            and _HAS_FP8_E4M3FN
+            and flat.dtype == torch.uint8
+        )
 
         for idx, spec in enumerate(self.plan.targets):
             n_a = r * spec.d_in
             n_b = spec.d_out * r
             s_a = float(scales[2 * idx].item())
             s_b = float(scales[2 * idx + 1].item())
-            a = flat[offset : offset + n_a].to(device=device, dtype=dtype).view(r, spec.d_in) * s_a
+            slice_a = flat[offset : offset + n_a]
             offset += n_a
-            b = flat[offset : offset + n_b].to(device=device, dtype=dtype).view(spec.d_out, r) * s_b
+            slice_b = flat[offset : offset + n_b]
             offset += n_b
+            if use_fp8:
+                a = (
+                    slice_a.view(torch.float8_e4m3fn)
+                    .to(device=device, dtype=dtype)
+                    .view(r, spec.d_in)
+                    * s_a
+                )
+                b = (
+                    slice_b.view(torch.float8_e4m3fn)
+                    .to(device=device, dtype=dtype)
+                    .view(spec.d_out, r)
+                    * s_b
+                )
+            else:
+                a = slice_a.to(device=device, dtype=dtype).view(r, spec.d_in) * s_a
+                b = slice_b.to(device=device, dtype=dtype).view(spec.d_out, r) * s_b
             adapters[spec.module_name] = (a, b)
         return adapters
 
@@ -385,10 +423,11 @@ class PackedNeocortex:
         if len(q_bytes) != q_len or len(s_bytes) != s_len:
             raise ValueError("Truncated PackedNeocortex tensor payload")
 
+        q_dtype = torch.uint8 if (dtype == "fp8" and _HAS_FP8_E4M3FN) else torch.int8
         if q_len > 0:
-            q_t = torch.frombuffer(bytearray(q_bytes), dtype=torch.int8).clone()
+            q_t = torch.frombuffer(bytearray(q_bytes), dtype=q_dtype).clone()
         else:
-            q_t = torch.zeros(0, dtype=torch.int8)
+            q_t = torch.zeros(0, dtype=q_dtype)
         if s_len > 0:
             s_t = torch.frombuffer(bytearray(s_bytes), dtype=torch.float32).clone()
         else:
@@ -522,6 +561,23 @@ def _chunk_shingle_novelty(
     return float(novel) / float(max(1, total))
 
 
+def resolve_adapter_modules(
+    model: nn.Module,
+    adapter_names: Iterable[str],
+) -> Dict[str, nn.Module]:
+    """Pre-resolve adapter target module names to `nn.Module` references once per model/session."""
+    needed = set(adapter_names)
+    if not needed:
+        return {}
+    resolved: Dict[str, nn.Module] = {}
+    for name, mod in model.named_modules():
+        if name in needed:
+            resolved[name] = mod
+            if len(resolved) == len(needed):
+                break
+    return resolved
+
+
 class NeocortexFastWeights:
     """Fixed-budget (>= 90% of B) Neocortex fast-weight engine across 7 hybrid LoRA targets.
 
@@ -544,20 +600,33 @@ class NeocortexFastWeights:
         model: nn.Module,
         adapters: Dict[str, Tuple[torch.Tensor, torch.Tensor]],
         scale: float = 1.0,
+        resolved_modules: Optional[Dict[str, nn.Module]] = None,
     ) -> Iterator[None]:
         """Temporarily apply low-rank Delta W = scale * (B @ A) via clean forward hooks."""
         if not adapters:
             yield
             return
 
-        module_map = dict(model.named_modules())
+        module_map = (
+            resolved_modules
+            if resolved_modules is not None
+            else resolve_adapter_modules(model, adapters.keys())
+        )
         handles = []
 
         def _make_hook(a_mat: torch.Tensor, b_mat: torch.Tensor, s: float):
             def _hook(_mod: nn.Module, inp: Tuple[torch.Tensor, ...], out: Any) -> Any:
                 x = inp[0]
-                a_t = a_mat.to(device=x.device, dtype=x.dtype)
-                b_t = b_mat.to(device=x.device, dtype=x.dtype)
+                a_t = (
+                    a_mat
+                    if (a_mat.device == x.device and a_mat.dtype == x.dtype)
+                    else a_mat.to(device=x.device, dtype=x.dtype)
+                )
+                b_t = (
+                    b_mat
+                    if (b_mat.device == x.device and b_mat.dtype == x.dtype)
+                    else b_mat.to(device=x.device, dtype=x.dtype)
+                )
                 delta = F.linear(F.linear(x, a_t), b_t) * s
                 if isinstance(out, tuple):
                     return (out[0] + delta, *out[1:])
@@ -582,20 +651,23 @@ class NeocortexFastWeights:
         scale: float,
         is_zero: bool = False,
     ) -> PackedNeocortex:
+        use_fp8 = plan.dtype == "fp8" and _HAS_FP8_E4M3FN
         if plan.rank == 0 or len(plan.targets) == 0:
+            q_dtype = torch.uint8 if use_fp8 else torch.int8
             return PackedNeocortex(
                 plan=plan,
-                q_weights=torch.zeros(0, dtype=torch.int8),
+                q_weights=torch.zeros(0, dtype=q_dtype),
                 scales=torch.zeros(0, dtype=torch.float32),
                 is_zero=True,
             )
 
+        quant_fn = _quantize_fp8_sym if use_fp8 else _quantize_int8_sym
         chunks: List[torch.Tensor] = []
         scales: List[float] = []
         for spec in plan.targets:
             a_t, b_t = adapters[spec.module_name]
-            qa, sa = _quantize_int8_sym(a_t)
-            qb, sb = _quantize_int8_sym(b_t)
+            qa, sa = quant_fn(a_t)
+            qb, sb = quant_fn(b_t)
             chunks.append(qa.reshape(-1))
             chunks.append(qb.reshape(-1))
             scales.append(sa)
@@ -644,9 +716,10 @@ class NeocortexFastWeights:
                     is_zero=base_packed.is_zero,
                 )
                 return cloned, {"ttt_steps_run": 0.0, "ttt_chunks_skipped_noise": 0.0, "neocortex_flops": 0.0}
+            q_dtype = torch.uint8 if (plan.dtype == "fp8" and _HAS_FP8_E4M3FN) else torch.int8
             packed = PackedNeocortex(
                 plan=plan,
-                q_weights=torch.zeros(0, dtype=torch.int8),
+                q_weights=torch.zeros(0, dtype=q_dtype),
                 scales=torch.zeros(0, dtype=torch.float32),
                 is_zero=True,
             )
@@ -710,13 +783,12 @@ class NeocortexFastWeights:
         trust_clamps = 0
 
         # Length-invariant effective LR, synaptic habituation, and per-module Frobenius trust region
-        # (read via getattr so CLSV2Config stays backwards-compatible without breaking callers).
         base_lr = float(self.config.ttt_lr)
-        ref_chunks = float(getattr(self.config, "ttt_ref_chunks", 4.0))
-        trust_region_max_norm = float(getattr(self.config, "ttt_trust_region_max_norm", 0.15))
-        hab_skip_nll = float(getattr(self.config, "ttt_habituation_skip_nll", 0.35))
-        hab_tok_nll = float(getattr(self.config, "ttt_habituation_tok_nll", 0.55))
-        hab_min_novelty = float(getattr(self.config, "ttt_habituation_min_novelty", 0.08))
+        ref_chunks = float(self.config.ttt_ref_chunks)
+        trust_region_max_norm = float(self.config.ttt_trust_region_max_norm)
+        hab_skip_nll = float(self.config.ttt_habituation_skip_nll)
+        hab_tok_nll = float(self.config.ttt_habituation_tok_nll)
+        hab_min_novelty = float(self.config.ttt_habituation_min_novelty)
         chunk_size = max(16, int(self.config.chunk_size))
 
         # Pre-count active (non-noise) chunks in O(L / C) for strictly O(1) total plasticity budget
@@ -757,6 +829,7 @@ class NeocortexFastWeights:
             n_lora_p = plan.total_lora_params
             seen_shingles: set[int] = set()
             active_chunk_idx = 0
+            resolved_modules = resolve_adapter_modules(model, adapters.keys())
 
             input_grad_handle = None
             if device.type == "cuda" and hasattr(model, "get_input_embeddings"):
@@ -801,7 +874,12 @@ class NeocortexFastWeights:
 
                         for _ in range(int(self.config.ttt_steps)):
                             opt.zero_grad(set_to_none=True)
-                            with self.apply_adapters(model, adapters, scale=scale):
+                            with self.apply_adapters(
+                                model,
+                                adapters,
+                                scale=scale,
+                                resolved_modules=resolved_modules,
+                            ):
                                 if device.type == "cuda":
                                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                                         logits, _, _ = model_forward(
