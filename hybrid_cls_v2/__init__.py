@@ -23,6 +23,7 @@ from .crystallized import (
     HeadSharpnessReport,
     PinnedSinkWardArchive,
     classify_head_sharpness,
+    crystallize_model_append,
     crystallize_model_prefill,
     crystallize_model_query,
 )
@@ -99,6 +100,7 @@ __all__ = [
     "PinnedSinkWardArchive",
     "CrystallizedAttentionLayerState",
     "CrystallizedModelState",
+    "crystallize_model_append",
     "crystallize_model_prefill",
     "crystallize_model_query",
     "AmbientSurprisalRouter",

@@ -465,3 +465,133 @@ def test_session_resolved_modules_populated_and_reused_across_queries() -> None:
     session.resolved_modules = None
     res3 = engine.query(model, session, query_ids)
     assert torch.allclose(res1.logits, res3.logits, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 8. HybridServingRouter crystallized mode: routing, LRU cache, and apply_diff
+# ---------------------------------------------------------------------------
+
+
+def test_serving_router_crystallized_mode_lru_and_diff() -> None:
+    from hybrid_cls_v2 import HybridServingRouter, ServingRouterConfig
+
+    model = _make_mini_model(seed=31415)
+    doc = _sample_code_doc(repeats=3)
+    base_ids = _encode_bytes(doc)
+    base_len = int(base_ids.shape[1])
+    query_ids = _encode_bytes("def compute_metric_0(")
+    diff_ids = _encode_bytes("def added_helper(z: int) -> int:\n    return z * 2\n")
+    diff_len = int(diff_ids.shape[1])
+
+    # 1. Auto mode with CLSV2Config(attention_mode="crystallized")
+    cls_cfg = CLSV2Config(
+        attention_mode="crystallized",
+        crystallized_frontier_tokens=32,
+        crystallized_ward_atoms=32,
+        chunk_size=32,
+        pin_sink_tokens=1,
+    )
+    router = HybridServingRouter(
+        cls_config=cls_cfg,
+        router_config=ServingRouterConfig(
+            min_cls_tokens=4096,
+            min_reuse_queries=2,
+            max_cached_sessions=2,
+            force_mode="auto",
+        ),
+    )
+
+    # Short single-shot stays on standard_kv
+    out_short = router.query_context(model, base_ids, query_ids, expected_queries=1)
+    assert out_short.backend_used == "standard_kv"
+    assert router.cached_session_count == 0
+
+    # Multi-query routes to crystallized and caches in LRU
+    out1 = router.query_context(
+        model,
+        base_ids,
+        query_ids,
+        session_key="cryst-repo-alpha",
+        expected_queries=3,
+    )
+    assert out1.backend_used == "crystallized"
+    assert out1.route.reason == "multi_query_crystallized"
+    assert out1.route.cache_hit is False
+    assert out1.escalated_from_spill is False
+    assert out1.cls_result is None
+    assert torch.isfinite(out1.logits).all()
+    assert router.cached_session_count == 1
+    assert router.has_cached_session("cryst-repo-alpha") is True
+
+    # 2nd query hits warm crystallized LRU cache with identical logits
+    out2 = router.query_context(
+        model,
+        base_ids,
+        query_ids,
+        session_key="cryst-repo-alpha",
+        expected_queries=1,
+    )
+    assert out2.backend_used == "crystallized"
+    assert out2.route.reason == "warm_crystallized_cache_hit"
+    assert out2.route.cache_hit is True
+    assert router.cached_session_count == 1
+    assert torch.allclose(out1.logits, out2.logits, atol=1e-6)
+
+    # Incremental diff via apply_diff updates total_tokens_seen without re-prefilling
+    state_after = router.apply_diff(
+        model,
+        session_key="cryst-repo-alpha",
+        diff_token_ids=diff_ids,
+    )
+    assert state_after.total_tokens_seen == base_len + diff_len
+    assert router.cached_session_count == 1
+
+    out3 = router.query_context(
+        model,
+        base_ids,
+        query_ids,
+        session_key="cryst-repo-alpha",
+        expected_queries=1,
+    )
+    assert out3.backend_used == "crystallized"
+    assert out3.route.cache_hit is True
+    assert torch.isfinite(out3.logits).all()
+
+    assert router.evict_session("cryst-repo-alpha") is True
+    assert router.cached_session_count == 0
+    assert router.has_cached_session("cryst-repo-alpha") is False
+
+    # 2. Explicit force_mode="crystallized"
+    forced_router = HybridServingRouter(
+        cls_config=CLSV2Config(
+            crystallized_frontier_tokens=32,
+            crystallized_ward_atoms=32,
+            chunk_size=32,
+        ),
+        router_config=ServingRouterConfig(force_mode="crystallized", max_cached_sessions=2),
+    )
+    fout1 = forced_router.query_context(
+        model,
+        base_ids,
+        query_ids,
+        session_key="forced-cryst",
+        expected_queries=1,
+    )
+    assert fout1.backend_used == "crystallized"
+    assert fout1.route.reason == "forced_crystallized"
+    assert fout1.route.cache_hit is False
+    assert forced_router.cached_session_count == 1
+
+    fout2 = forced_router.query_context(
+        model,
+        base_ids,
+        query_ids,
+        session_key="forced-cryst",
+        expected_queries=1,
+    )
+    assert fout2.backend_used == "crystallized"
+    assert fout2.route.cache_hit is True
+    assert torch.allclose(fout1.logits, fout2.logits, atol=1e-6)
+
+    forced_router.clear_sessions()
+    assert forced_router.cached_session_count == 0

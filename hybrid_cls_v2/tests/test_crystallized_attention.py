@@ -7,6 +7,7 @@ import math
 
 import pytest
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 import hybrid_cls_v2
@@ -19,11 +20,12 @@ from hybrid_cls_v2.crystallized import (
     HeadSharpnessReport,
     PinnedSinkWardArchive,
     classify_head_sharpness,
+    crystallize_model_append,
     crystallize_model_prefill,
     crystallize_model_query,
 )
 from hybrid_cls_v2.engine import CLSV2Engine
-from hybrid_cls_v2.model_compat import Qwen4HybridMiniConfig, Qwen4HybridMiniModel
+from hybrid_cls_v2.model_compat import Qwen4HybridMiniConfig, Qwen4HybridMiniModel, RMSNorm, _apply_rope
 
 
 # ---------------------------------------------------------------------------
@@ -700,3 +702,317 @@ def test_engine_prefill_and_query_crystallized() -> None:
     ):
         assert hasattr(hybrid_cls_v2, sym), f"Missing top-level export: {sym}"
         assert sym in hybrid_cls_v2.__all__, f"Missing from __all__: {sym}"
+
+
+# ---------------------------------------------------------------------------
+# 11. Default carrier_decay=1.0 & Full Pickle-Free Binary Serialization
+# ---------------------------------------------------------------------------
+
+
+def test_default_carrier_decay_is_undiscounted() -> None:
+    """CrystallizedConfig defaults to exact undiscounted carrier_decay=1.0 while allowing < 1.0."""
+    cfg_default = CrystallizedConfig()
+    assert cfg_default.carrier_decay == 1.0
+
+    cfg_decayed = CrystallizedConfig(carrier_decay=0.95)
+    assert cfg_decayed.carrier_decay == pytest.approx(0.95)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_fixed_state_carrier_serialization_roundtrip(dtype: torch.dtype) -> None:
+    """FixedStateCarrier.to_bytes() / from_bytes() preserves all tensors, metadata, and attend() outputs bitwise."""
+    torch.manual_seed(606)
+    h, d_k, d_v = 3, 16, 16
+    cfg = CrystallizedConfig(
+        pin_sink_tokens=2,
+        frontier_tokens=10,
+        ward_atoms=8,
+        sharpness_threshold=0.40,
+        carrier_decay=1.0,
+        top1_mass_threshold=0.65,
+    )
+    carrier = FixedStateCarrier(num_heads=h, head_dim=d_k, value_dim=d_v, config=cfg, dtype=dtype)
+    k = torch.randn(h, 48, d_k, dtype=dtype)
+    v = torch.randn(h, 48, d_v, dtype=dtype)
+    carrier.update(k, v)
+    assert carrier.carrier_tokens == 48 - cfg.pin_sink_tokens - cfg.frontier_tokens
+
+    payload = carrier.to_bytes()
+    restored = FixedStateCarrier.from_bytes(payload)
+
+    assert restored.num_heads == carrier.num_heads
+    assert restored.head_dim == carrier.head_dim
+    assert restored.value_dim == carrier.value_dim
+    assert restored.dtype == carrier.dtype
+    assert restored.active_sink == carrier.active_sink
+    assert restored.active_frontier == carrier.active_frontier
+    assert restored.carrier_tokens == carrier.carrier_tokens
+    assert restored.total_tokens_seen == carrier.total_tokens_seen
+    assert restored.config.carrier_decay == pytest.approx(cfg.carrier_decay)
+    assert restored.config.top1_mass_threshold == pytest.approx(cfg.top1_mass_threshold)
+    assert restored.exact_bytes() == carrier.exact_bytes()
+
+    assert torch.equal(restored.sink_k, carrier.sink_k)
+    assert torch.equal(restored.sink_v, carrier.sink_v)
+    assert torch.equal(restored.frontier_k, carrier.frontier_k)
+    assert torch.equal(restored.frontier_v, carrier.frontier_v)
+    assert torch.equal(restored.kv_state, carrier.kv_state)
+    assert torch.equal(restored.k_norm_state, carrier.k_norm_state)
+
+    q = torch.randn(1, h, 4, d_k, dtype=dtype)
+    assert torch.equal(restored.attend(q), carrier.attend(q))
+
+
+def test_crystallized_model_state_serialization_bit_identical_query() -> None:
+    """CrystallizedModelState.to_bytes() / from_bytes() produces bit-identical query logits."""
+    torch.manual_seed(707)
+    model_cfg = Qwen4HybridMiniConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=128,
+    )
+    model = Qwen4HybridMiniModel(model_cfg).eval()
+    cryst_cfg = CrystallizedConfig(
+        pin_sink_tokens=2,
+        frontier_tokens=16,
+        ward_atoms=16,
+        sharpness_threshold=0.35,
+        carrier_decay=1.0,
+    )
+
+    ctx_ids = torch.randint(0, model_cfg.vocab_size, (1, 96))
+    query_ids = torch.randint(0, model_cfg.vocab_size, (1, 10))
+
+    state = crystallize_model_prefill(model, ctx_ids, config=cryst_cfg, chunk_size=32)
+    payload = state.to_bytes()
+    restored = CrystallizedModelState.from_bytes(payload)
+
+    assert restored.total_tokens_seen == state.total_tokens_seen
+    assert restored.exact_bytes() == state.exact_bytes()
+    assert set(restored.full_attn_layers.keys()) == set(state.full_attn_layers.keys())
+    assert set(restored.linear_attn_states.keys()) == set(state.linear_attn_states.keys())
+    assert restored.config.carrier_decay == pytest.approx(cryst_cfg.carrier_decay)
+
+    logits_orig = crystallize_model_query(model, state, query_ids)
+    logits_restored = crystallize_model_query(model, restored, query_ids)
+    assert torch.equal(logits_orig, logits_restored)
+
+
+# ---------------------------------------------------------------------------
+# 12. Incremental Streaming Continuation (crystallize_model_append)
+# ---------------------------------------------------------------------------
+
+
+def test_crystallize_model_append_immutability_and_exact_parity() -> None:
+    """crystallize_model_append preserves base state immutably and matches single-pass prefill within capacity."""
+    torch.manual_seed(808)
+    # 1. Hybrid 3:1 linear + full attention model (aligned chunk boundary)
+    model_cfg = Qwen4HybridMiniConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=128,
+    )
+    model = Qwen4HybridMiniModel(model_cfg).eval()
+
+    # S=2, F=24, R=40 => S+F+R = 66 >= len(ctx1) + len(ctx2) = 56; sharpness_threshold=1.0 => all sharp
+    cryst_cfg = CrystallizedConfig(
+        pin_sink_tokens=2,
+        frontier_tokens=24,
+        ward_atoms=40,
+        sharpness_threshold=1.0,
+    )
+    ctx1 = torch.randint(0, model_cfg.vocab_size, (1, 32))
+    ctx2 = torch.randint(0, model_cfg.vocab_size, (1, 24))
+    query_ids = torch.randint(0, model_cfg.vocab_size, (1, 8))
+
+    base_state = crystallize_model_prefill(model, ctx1, config=cryst_cfg, chunk_size=16)
+    base_snap = _snapshot_model_state(base_state)
+
+    appended_state = crystallize_model_append(model, base_state, ctx2, chunk_size=16)
+    # Base state must remain strictly immutable
+    _assert_state_unchanged(base_state, base_snap)
+
+    single_pass_state = crystallize_model_prefill(
+        model, torch.cat([ctx1, ctx2], dim=1), config=cryst_cfg, chunk_size=16
+    )
+
+    assert appended_state.total_tokens_seen == single_pass_state.total_tokens_seen == 56
+    assert appended_state.last_logits is not None
+    assert single_pass_state.last_logits is not None
+    assert torch.allclose(appended_state.last_logits, single_pass_state.last_logits, atol=1e-4, rtol=1e-4)
+
+    logits_appended = crystallize_model_query(model, appended_state, query_ids)
+    logits_single = crystallize_model_query(model, single_pass_state, query_ids)
+    assert torch.allclose(logits_appended, logits_single, atol=1e-4, rtol=1e-4)
+
+    # 2. Full-attention model with arbitrary (non-multiple) chunk boundaries
+    full_cfg = Qwen4HybridMiniConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=128,
+        layer_types=("full_attention", "full_attention"),
+    )
+    full_model = Qwen4HybridMiniModel(full_cfg).eval()
+    c1 = torch.randint(0, full_cfg.vocab_size, (1, 27))
+    c2 = torch.randint(0, full_cfg.vocab_size, (1, 21))
+    s_base = crystallize_model_prefill(full_model, c1, config=cryst_cfg, chunk_size=16)
+    s_app = crystallize_model_append(full_model, s_base, c2, chunk_size=16)
+    s_one = crystallize_model_prefill(full_model, torch.cat([c1, c2], dim=1), config=cryst_cfg, chunk_size=16)
+    assert s_app.total_tokens_seen == s_one.total_tokens_seen == 48
+    assert torch.allclose(
+        crystallize_model_query(full_model, s_app, query_ids),
+        crystallize_model_query(full_model, s_one, query_ids),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 13. HuggingFace CausalLM Compatibility (model.model.layers layout)
+# ---------------------------------------------------------------------------
+
+
+class _MockHFConfig:
+    def __init__(
+        self,
+        vocab_size: int = 128,
+        hidden_size: int = 64,
+        num_hidden_layers: int = 2,
+        num_attention_heads: int = 4,
+        num_key_value_heads: int = 2,
+        intermediate_size: int = 128,
+        rope_theta: float = 10000.0,
+    ) -> None:
+        self.vocab_size = vocab_size
+        self.hidden_size = hidden_size
+        self.num_hidden_layers = num_hidden_layers
+        self.num_attention_heads = num_attention_heads
+        self.num_key_value_heads = num_key_value_heads
+        self.head_dim = hidden_size // num_attention_heads
+        self.intermediate_size = intermediate_size
+        self.rope_theta = rope_theta
+
+
+class _MockHFSelfAttn(nn.Module):
+    """Standard HF-style self_attn (metadata read from model.config, no custom n_heads attrs)."""
+
+    def __init__(self, cfg: _MockHFConfig) -> None:
+        super().__init__()
+        self.q_proj = nn.Linear(cfg.hidden_size, cfg.num_attention_heads * cfg.head_dim, bias=False)
+        self.k_proj = nn.Linear(cfg.hidden_size, cfg.num_key_value_heads * cfg.head_dim, bias=False)
+        self.v_proj = nn.Linear(cfg.hidden_size, cfg.num_key_value_heads * cfg.head_dim, bias=False)
+        self.o_proj = nn.Linear(cfg.num_attention_heads * cfg.head_dim, cfg.hidden_size, bias=False)
+        self._cfg = cfg
+
+    def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, None]:
+        bsz, seq_len, _ = hidden_states.shape
+        n_h = self._cfg.num_attention_heads
+        n_kv = self._cfg.num_key_value_heads
+        d = self._cfg.head_dim
+        q = self.q_proj(hidden_states).view(bsz, seq_len, n_h, d).transpose(1, 2)
+        k = self.k_proj(hidden_states).view(bsz, seq_len, n_kv, d).transpose(1, 2)
+        v = self.v_proj(hidden_states).view(bsz, seq_len, n_kv, d).transpose(1, 2)
+        q = _apply_rope(q, 0, self._cfg.rope_theta)
+        k = _apply_rope(k, 0, self._cfg.rope_theta)
+        if n_kv != n_h:
+            rep = n_h // n_kv
+            k = k.repeat_interleave(rep, dim=1)
+            v = v.repeat_interleave(rep, dim=1)
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        out = out.transpose(1, 2).contiguous().view(bsz, seq_len, n_h * d)
+        return self.o_proj(out), None
+
+
+class _MockHFLayer(nn.Module):
+    def __init__(self, cfg: _MockHFConfig) -> None:
+        super().__init__()
+        self.input_layernorm = RMSNorm(cfg.hidden_size)
+        self.self_attn = _MockHFSelfAttn(cfg)
+        self.post_attention_layernorm = RMSNorm(cfg.hidden_size)
+        self.mlp = nn.Sequential(
+            nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False),
+            nn.SiLU(),
+            nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False),
+        )
+
+
+class _MockHFBackbone(nn.Module):
+    def __init__(self, cfg: _MockHFConfig) -> None:
+        super().__init__()
+        self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+        self.layers = nn.ModuleList([_MockHFLayer(cfg) for _ in range(cfg.num_hidden_layers)])
+        self.norm = RMSNorm(cfg.hidden_size)
+
+
+class _MockHFCausalLM(nn.Module):
+    """Minimal HuggingFace-style CausalLM exposing `config`, `model.{embed_tokens,layers,norm}`, and `lm_head`."""
+
+    def __init__(self, cfg: _MockHFConfig) -> None:
+        super().__init__()
+        self.config = cfg
+        self.model = _MockHFBackbone(cfg)
+        self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
+
+    def forward_full(self, input_ids: torch.Tensor) -> torch.Tensor:
+        x = self.model.embed_tokens(input_ids)
+        for layer in self.model.layers:
+            attn_out, _ = layer.self_attn(layer.input_layernorm(x))
+            x = x + attn_out
+            x = x + layer.mlp(layer.post_attention_layernorm(x))
+        return self.lm_head(self.model.norm(x))
+
+
+def test_hf_causallm_prefill_query_and_append() -> None:
+    """Mock HF-style model.model.layers CausalLM works seamlessly with prefill, query, and append."""
+    torch.manual_seed(909)
+    hf_cfg = _MockHFConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=128,
+        rope_theta=10000.0,
+    )
+    hf_model = _MockHFCausalLM(hf_cfg).eval()
+
+    # S=2, F=24, R=32 => S+F+R = 58 >= 20 + 16 + 8 = 44; all sharp for exact match check
+    cryst_cfg = CrystallizedConfig(
+        pin_sink_tokens=2,
+        frontier_tokens=24,
+        ward_atoms=32,
+        sharpness_threshold=1.0,
+    )
+    ctx1 = torch.randint(0, hf_cfg.vocab_size, (1, 20))
+    ctx2 = torch.randint(0, hf_cfg.vocab_size, (1, 16))
+    query_ids = torch.randint(0, hf_cfg.vocab_size, (1, 8))
+    full_ids = torch.cat([ctx1, ctx2, query_ids], dim=1)
+
+    with torch.no_grad():
+        ref_logits = hf_model.forward_full(full_ids)[:, -query_ids.shape[1] :, :]
+
+    state1 = crystallize_model_prefill(hf_model, ctx1, config=cryst_cfg, chunk_size=12)
+    assert state1.total_tokens_seen == 20
+    assert len(state1.full_attn_layers) == 2
+    assert len(state1.linear_attn_states) == 0
+
+    state2 = crystallize_model_append(hf_model, state1, ctx2, chunk_size=12)
+    assert state1.total_tokens_seen == 20
+    assert state2.total_tokens_seen == 36
+
+    logits = crystallize_model_query(hf_model, state2, query_ids)
+    assert logits.shape == ref_logits.shape
+    assert torch.allclose(logits, ref_logits, atol=1e-4, rtol=1e-4)
+
+    # Also verify binary round-trip on the HF CausalLM state
+    restored = CrystallizedModelState.from_bytes(state2.to_bytes())
+    assert torch.equal(crystallize_model_query(hf_model, restored, query_ids), logits)

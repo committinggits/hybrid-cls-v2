@@ -814,3 +814,25 @@ class CLSV2Engine:
         )
         query_ms = (time.perf_counter() - t0) * 1000.0
         return logits, query_ms
+
+    @torch.no_grad()
+    def append_crystallized(
+        self,
+        model: nn.Module,
+        state: Any,
+        new_token_ids: torch.Tensor,
+        chunk_size: Optional[int] = None,
+    ) -> Any:
+        """Incrementally append tokens to an existing `CrystallizedModelState` in O(|new_tokens|) time."""
+        from .crystallized import crystallize_model_append
+
+        if self.config.fp32_router_guard:
+            enforce_fp32_routers(model, strict=False)
+
+        eff_chunk_size = int(chunk_size or self.config.chunk_size)
+        return crystallize_model_append(
+            model,
+            state,
+            new_token_ids,
+            chunk_size=eff_chunk_size,
+        )

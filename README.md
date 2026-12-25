@@ -29,6 +29,22 @@ Both modes are benchmarked side-by-side below on live `48 GB L40S` silicon (pure
 
 ---
 
+## What's New in `v1.3.0`: Crystallized Attention, Systems Hardening & Issue #1 Ablations
+
+- **Zero-Gradient Crystallized Attention (`hybrid_cls_v2/crystallized.py`):** Inspired by Foss (2026), partitions full-attention heads by causal normalized entropy into **diffuse heads** (`FixedStateCarrier`: strictly `O(1)` associative state + pinned sink + recent frontier) and **sharp recall heads** (`PinnedSinkWardArchive`: pinned first-token sink + recent frontier + vectorized Ward minimum-variance merging with exact `log(count)` logit bias and index correction). Supports zero-gradient `prefill_crystallized()`, incremental `O(|diff|)` `append_crystallized()`, non-mutating `query_crystallized()`, pickle-free binary serialization, HuggingFace `CausalLM` compatibility, and `HybridServingRouter` (`attention_mode="crystallized"` / `force_mode="crystallized"`).
+- **Systems, Quantization & Security Hardening:**
+  - First-class `v0.4.0` trust-region & habituation fields plus Crystallized Attention fields on `CLSV2Config`
+  - Real `float8_e4m3fn` packing for `neocortex_dtype="fp8"`
+  - `CLSV2Register` v2 wire format authenticating `cfg_blob` + `meta_blob` via HMAC-SHA256 (backwards-compatible with v1)
+  - Pinned Token-0 attention sinks with contiguous sink-to-span stitching in `HippocampusEpisodicStore`
+  - Fail-closed base-truncation tracking in `merge_diff_pack()`
+  - HuggingFace `DynamicCache` INT4/INT8 quantization + `cache_position` forwarding in `model_forward()`
+  - Pre-resolved adapter module caching on `CLSV2Session`
+  - Pure-`std` `#![forbid(unsafe_code)]` RFC 7693 BLAKE2b-128 in `rust_fast/src/lib.rs` matching Python `WholeSymbolSpillBoundary` bit-for-bit
+- **Controlled 5-Way Ablation Benchmark (Issue #1, `benchmarks/bench_ablation_and_crystallized.py`):** Compares `full_kv`, `hippocampus_only`, `neocortex_only`, `hybrid_cls_v2`, and `crystallized` with `SPILL` fallback disabled plus held-out unrelated prompt drift KL (`0.000000` for `crystallized`).
+
+---
+
 ## Live 48 GB NVIDIA L40S End-to-End Generative Parity (`v0.5.0`, `Qwen4-35B-A3B-TableFree`)
 
 Measured live on a single 48 GB NVIDIA L40S GPU (`max_new_tokens=24`, `enable_thinking=False`, `budget_bytes=32 MiB`, strictly flat **`27.19 MiB` / `28,515,492 B`** register, `fla 0.5.1` active without compiled `causal_conv1d`/`flash_attn`).
@@ -117,7 +133,7 @@ python examples/quickstart_o1_memory.py
 python benchmarks/reproduce_o1_kvcache.py --mode dry-run --lengths 4096,16384
 ```
 
-Run the full Python test suite (`34` tests covering `O(1)` memory, zero-regex intrinsic salience, trust-region & habituation anti-parrot bounds, code + general document salience, incremental diffs, generative parity, and serving auto-routing) and optional pure-std Rust kernel tests (`3` tests):
+Run the full Python test suite (`60+` tests covering `O(1)` memory, zero-gradient Crystallized Attention, zero-regex intrinsic salience, trust-region & habituation anti-parrot bounds, `CLSV2Register` v2 HMAC-SHA256 authentication, code + general document salience, incremental diffs, generative parity, and serving auto-routing) and optional pure-std Rust kernel tests (`5` tests, including RFC 7693 BLAKE2b-128 parity):
 
 ```bash
 pytest -v
@@ -231,6 +247,35 @@ out = router.query_context(
     model, token_ids, query_ids, session_key="org/repo", expected_queries=4, source_text=source
 )
 print(out.backend_used, out.route.reason, out.escalated_from_spill)
+```
+
+### Zero-Gradient Crystallized Attention & Issue #1 5-Way Ablation (`v1.3.0`)
+
+```python
+import torch
+from hybrid_cls_v2 import CLSV2Config, CLSV2Engine, Qwen4HybridMiniModel
+
+model = Qwen4HybridMiniModel().eval()
+engine = CLSV2Engine(CLSV2Config(attention_mode="crystallized"))
+
+token_ids = torch.tensor(list(b"def verify_access(score: int) -> bool:\n    return score >= 80\n"), dtype=torch.long).unsqueeze(0)
+diff_ids = torch.tensor(list(b'API_SIGNING_KEY = "9a7e4c1b8f20d635e1a4b9c7d2f08351"\n'), dtype=torch.long).unsqueeze(0)
+query_ids = torch.tensor(list(b"verify_access(80)"), dtype=torch.long).unsqueeze(0)
+
+# 1. Zero-gradient O(1) prefill (Fixed-State Carriers + Pinned-Sink Ward KV)
+state = engine.prefill_crystallized(model, token_ids)
+
+# 2. Incremental O(|diff|) append without re-prefilling the prefix
+state = engine.append_crystallized(model, state, diff_ids)
+
+# 3. Non-mutating query (0.000000 held-out unrelated prompt drift KL)
+logits, query_ms = engine.query_crystallized(model, state, query_ids)
+print(state.exact_bytes(), f"{query_ms:.2f} ms")
+```
+
+```bash
+# Run the controlled 5-way ablation benchmark (Issue #1: full_kv, hippocampus_only, neocortex_only, hybrid_cls_v2, crystallized):
+python3 benchmarks/bench_ablation_and_crystallized.py --length 4096
 ```
 
 ### End-to-End 5-Suite Generative Parity & Fast-Kernel GPU Docker (`causal_conv1d` + `flash-attn`)

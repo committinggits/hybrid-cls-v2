@@ -88,6 +88,8 @@ _DTYPE_TO_CODE: Dict[torch.dtype, int] = {
     torch.float16: 1,
     torch.bfloat16: 2,
     torch.float64: 3,
+    torch.int64: 4,
+    torch.int32: 5,
 }
 _CODE_TO_DTYPE: Dict[int, torch.dtype] = {v: k for k, v in _DTYPE_TO_CODE.items()}
 
@@ -129,7 +131,7 @@ class CrystallizedConfig:
     ward_atoms: int = 128
     pin_sink_tokens: int = 1
     sharpness_threshold: float = 0.35
-    carrier_decay: float = 0.995
+    carrier_decay: float = 1.0
     use_log_count_bias: bool = True
     use_index_correction: bool = True
     top1_mass_threshold: float = 0.60
@@ -268,6 +270,11 @@ def _positive_feature_map(x: torch.Tensor) -> torch.Tensor:
     return phi / phi.norm(dim=-1, keepdim=True).clamp(min=1e-6)
 
 
+_FSCA_MAGIC = b"FSCA"
+_FSCA_VERSION = 1
+_FSCA_HEADER_FMT = "<4sBBIIIIIIIIIIdddBB"
+
+
 class FixedStateCarrier:
     """Strictly O(1) fixed-state associative carrier for diffuse attention heads.
 
@@ -324,14 +331,17 @@ class FixedStateCarrier:
         phi_k = _positive_feature_map(k_ev)  # [H_d, E, D_k] float32
         vf = v_ev.detach().float()           # [H_d, E, D_v] float32
 
-        # Decay existing state by gamma^E
-        self.kv_state.mul_(gamma ** e_len)
-        self.k_norm_state.mul_(gamma ** e_len)
+        # Decay existing state by gamma^E when gamma < 1.0; exact undiscounted sum when gamma == 1.0
+        if gamma < 1.0:
+            self.kv_state.mul_(gamma ** e_len)
+            self.k_norm_state.mul_(gamma ** e_len)
 
-        # Weight newest evicted token by gamma^0, oldest by gamma^(E-1)
-        exponents = torch.arange(e_len - 1, -1, -1, device=phi_k.device, dtype=torch.float32)
-        weights = (gamma ** exponents).view(1, e_len, 1)
-        phi_k_w = phi_k * weights
+            # Weight newest evicted token by gamma^0, oldest by gamma^(E-1)
+            exponents = torch.arange(e_len - 1, -1, -1, device=phi_k.device, dtype=torch.float32)
+            weights = (gamma ** exponents).view(1, e_len, 1)
+            phi_k_w = phi_k * weights
+        else:
+            phi_k_w = phi_k
 
         self.kv_state.add_(torch.einsum("htd,htv->hdv", phi_k_w, vf))
         self.k_norm_state.add_(phi_k_w.sum(dim=1))
@@ -613,6 +623,157 @@ class FixedStateCarrier:
             )
         )
 
+    def clone(self) -> "FixedStateCarrier":
+        """Return a deep copy of this carrier with cloned tensor buffers."""
+        cfg = CrystallizedConfig(
+            frontier_tokens=self.config.frontier_tokens,
+            ward_atoms=self.config.ward_atoms,
+            pin_sink_tokens=self.config.pin_sink_tokens,
+            sharpness_threshold=self.config.sharpness_threshold,
+            carrier_decay=self.config.carrier_decay,
+            use_log_count_bias=self.config.use_log_count_bias,
+            use_index_correction=self.config.use_index_correction,
+            top1_mass_threshold=self.config.top1_mass_threshold,
+        )
+        copy = FixedStateCarrier(
+            num_heads=self.num_heads,
+            head_dim=self.head_dim,
+            value_dim=self.value_dim,
+            config=cfg,
+            dtype=self.dtype,
+            device=self.device,
+        )
+        copy.sink_k.copy_(self.sink_k)
+        copy.sink_v.copy_(self.sink_v)
+        copy.frontier_k.copy_(self.frontier_k)
+        copy.frontier_v.copy_(self.frontier_v)
+        copy.kv_state.copy_(self.kv_state)
+        copy.k_norm_state.copy_(self.k_norm_state)
+        copy.active_sink = int(self.active_sink)
+        copy.active_frontier = int(self.active_frontier)
+        copy.carrier_tokens = int(self.carrier_tokens)
+        copy.total_tokens_seen = int(self.total_tokens_seen)
+        return copy
+
+    def to_bytes(self) -> bytes:
+        """Serialize carrier to a compact, pickle-free binary payload."""
+        if self.dtype not in _DTYPE_TO_CODE:
+            raise ValueError(f"Unsupported dtype for serialization: {self.dtype}")
+        dtype_code = _DTYPE_TO_CODE[self.dtype]
+        header = struct.pack(
+            _FSCA_HEADER_FMT,
+            _FSCA_MAGIC,
+            _FSCA_VERSION,
+            dtype_code,
+            self.num_heads,
+            self.head_dim,
+            self.value_dim,
+            self.config.pin_sink_tokens,
+            self.config.ward_atoms,
+            self.config.frontier_tokens,
+            self.active_sink,
+            self.active_frontier,
+            self.carrier_tokens,
+            self.total_tokens_seen,
+            float(self.config.sharpness_threshold),
+            float(self.config.carrier_decay),
+            float(self.config.top1_mass_threshold),
+            1 if self.config.use_log_count_bias else 0,
+            1 if self.config.use_index_correction else 0,
+        )
+        parts = [
+            header,
+            _tensor_to_raw_bytes(self.sink_k),
+            _tensor_to_raw_bytes(self.sink_v),
+            _tensor_to_raw_bytes(self.frontier_k),
+            _tensor_to_raw_bytes(self.frontier_v),
+            _tensor_to_raw_bytes(self.kv_state),
+            _tensor_to_raw_bytes(self.k_norm_state),
+        ]
+        return b"".join(parts)
+
+    @classmethod
+    def from_bytes(
+        cls,
+        data: bytes,
+        device: Union[str, torch.device] = "cpu",
+    ) -> "FixedStateCarrier":
+        """Deserialize carrier from bytes produced by `to_bytes()`."""
+        header_size = struct.calcsize(_FSCA_HEADER_FMT)
+        if len(data) < header_size:
+            raise ValueError("Truncated FixedStateCarrier payload")
+        (
+            magic,
+            version,
+            dtype_code,
+            num_heads,
+            head_dim,
+            value_dim,
+            s_cap,
+            r_cap,
+            f_cap,
+            active_sink,
+            active_frontier,
+            carrier_tokens,
+            total_tokens_seen,
+            sharpness_threshold,
+            carrier_decay,
+            top1_mass_threshold,
+            use_log_count_bias,
+            use_index_correction,
+        ) = struct.unpack(_FSCA_HEADER_FMT, data[:header_size])
+
+        if magic != _FSCA_MAGIC:
+            raise ValueError(f"Invalid FixedStateCarrier magic: {magic!r}")
+        if version != _FSCA_VERSION:
+            raise ValueError(f"Unsupported FixedStateCarrier version: {version}")
+        if dtype_code not in _CODE_TO_DTYPE:
+            raise ValueError(f"Unknown dtype code: {dtype_code}")
+
+        dtype = _CODE_TO_DTYPE[dtype_code]
+        cfg = CrystallizedConfig(
+            frontier_tokens=f_cap,
+            ward_atoms=r_cap,
+            pin_sink_tokens=s_cap,
+            sharpness_threshold=sharpness_threshold,
+            carrier_decay=carrier_decay,
+            use_log_count_bias=bool(use_log_count_bias),
+            use_index_correction=bool(use_index_correction),
+            top1_mass_threshold=top1_mass_threshold,
+        )
+        carrier = cls(
+            num_heads=num_heads,
+            head_dim=head_dim,
+            value_dim=value_dim,
+            config=cfg,
+            dtype=dtype,
+            device=device,
+        )
+        dev = torch.device(device)
+        view = memoryview(data)
+        off = header_size
+
+        t, off = _raw_bytes_to_tensor(view, off, (num_heads, s_cap, head_dim), dtype)
+        carrier.sink_k.copy_(t.to(device=dev))
+        t, off = _raw_bytes_to_tensor(view, off, (num_heads, s_cap, value_dim), dtype)
+        carrier.sink_v.copy_(t.to(device=dev))
+
+        t, off = _raw_bytes_to_tensor(view, off, (num_heads, f_cap, head_dim), dtype)
+        carrier.frontier_k.copy_(t.to(device=dev))
+        t, off = _raw_bytes_to_tensor(view, off, (num_heads, f_cap, value_dim), dtype)
+        carrier.frontier_v.copy_(t.to(device=dev))
+
+        t, off = _raw_bytes_to_tensor(view, off, (num_heads, head_dim, value_dim), torch.float32)
+        carrier.kv_state.copy_(t.to(device=dev))
+        t, off = _raw_bytes_to_tensor(view, off, (num_heads, head_dim), torch.float32)
+        carrier.k_norm_state.copy_(t.to(device=dev))
+
+        carrier.active_sink = int(active_sink)
+        carrier.active_frontier = int(active_frontier)
+        carrier.carrier_tokens = int(carrier_tokens)
+        carrier.total_tokens_seen = int(total_tokens_seen)
+        return carrier
+
 
 # ---------------------------------------------------------------------------
 # 4. Pinned-Sink Ward Archive (Sharp Recall Heads, Strictly O(1))
@@ -696,6 +857,7 @@ class PinnedSinkWardArchive:
         # Pairwise squared Euclidean distance ||k_i - k_j||^2 + ||v_i - v_j||^2: [H, M, M]
         k_norm2 = kf.pow(2).sum(dim=-1, keepdim=True)  # [H, M, 1]
         v_norm2 = vf.pow(2).sum(dim=-1, keepdim=True)
+        kv_norm_sq = (k_norm2 + v_norm2).squeeze(-1)   # [H, M]
         dist_sq = (
             (k_norm2 + k_norm2.transpose(-2, -1) - 2.0 * torch.matmul(kf, kf.transpose(-2, -1))).clamp(min=0.0)
             + (v_norm2 + v_norm2.transpose(-2, -1) - 2.0 * torch.matmul(vf, vf.transpose(-2, -1))).clamp(min=0.0)
@@ -739,6 +901,8 @@ class PinnedSinkWardArchive:
             vf[head_idx, idx_i] = v_new
             cf[head_idx, idx_i] = c_new
             pf[head_idx, idx_i] = p_new
+            new_norm = k_new.pow(2).sum(dim=-1) + v_new.pow(2).sum(dim=-1)  # [H]
+            kv_norm_sq[head_idx, idx_i] = new_norm
             alive[head_idx, idx_j] = False
 
             # Invalidate retired slot idx_j in cost matrix
@@ -746,10 +910,14 @@ class PinnedSinkWardArchive:
             cost[head_idx, :, idx_j] = float("inf")
 
             # Recompute exact Ward costs between updated slot idx_i and all alive slots
-            dk = (kf - k_new.unsqueeze(1)).pow(2).sum(dim=-1)  # [H, M]
-            dv = (vf - v_new.unsqueeze(1)).pow(2).sum(dim=-1)  # [H, M]
+            # using cached per-slot squared norms (no [H, M, D] difference allocations)
+            dist_sq_row = (
+                kv_norm_sq
+                + new_norm.unsqueeze(1)
+                - 2.0 * (torch.einsum("hmd,hd->hm", kf, k_new) + torch.einsum("hmd,hd->hm", vf, v_new))
+            ).clamp(min=0.0)
             c_new_col = c_new.unsqueeze(1)
-            new_row = (c_new_col * cf / (c_new_col + cf).clamp(min=1e-12)) * (dk + dv)
+            new_row = (c_new_col * cf / (c_new_col + cf).clamp(min=1e-12)) * dist_sq_row
             new_row.masked_fill_(~alive, float("inf"))
             new_row[head_idx, idx_i] = float("inf")
 
@@ -1106,6 +1274,40 @@ class PinnedSinkWardArchive:
             )
         )
 
+    def clone(self) -> "PinnedSinkWardArchive":
+        """Return a deep copy of this archive with cloned tensor buffers."""
+        cfg = CrystallizedConfig(
+            frontier_tokens=self.config.frontier_tokens,
+            ward_atoms=self.config.ward_atoms,
+            pin_sink_tokens=self.config.pin_sink_tokens,
+            sharpness_threshold=self.config.sharpness_threshold,
+            carrier_decay=self.config.carrier_decay,
+            use_log_count_bias=self.config.use_log_count_bias,
+            use_index_correction=self.config.use_index_correction,
+            top1_mass_threshold=self.config.top1_mass_threshold,
+        )
+        copy = PinnedSinkWardArchive(
+            num_heads=self.num_heads,
+            head_dim=self.head_dim,
+            config=cfg,
+            dtype=self.dtype,
+            device=self.device,
+        )
+        copy.sink_k.copy_(self.sink_k)
+        copy.sink_v.copy_(self.sink_v)
+        copy.atom_k.copy_(self.atom_k)
+        copy.atom_v.copy_(self.atom_v)
+        copy.atom_counts.copy_(self.atom_counts)
+        copy.atom_pos.copy_(self.atom_pos)
+        copy.frontier_k.copy_(self.frontier_k)
+        copy.frontier_v.copy_(self.frontier_v)
+        copy.frontier_pos.copy_(self.frontier_pos)
+        copy.total_tokens_seen = int(self.total_tokens_seen)
+        copy.active_sink = int(self.active_sink)
+        copy.active_atoms = int(self.active_atoms)
+        copy.active_frontier = int(self.active_frontier)
+        return copy
+
     def to_bytes(self) -> bytes:
         """Serialize archive to a compact, pickle-free binary payload."""
         if self.dtype not in _DTYPE_TO_CODE:
@@ -1418,6 +1620,176 @@ class CrystallizedAttentionLayerState:
             total += self.carrier.exact_bytes()
         return total
 
+    def clone(self) -> "CrystallizedAttentionLayerState":
+        """Return a deep copy of this layer state with cloned archive/carrier buffers."""
+        cfg = CrystallizedConfig(
+            frontier_tokens=self.config.frontier_tokens,
+            ward_atoms=self.config.ward_atoms,
+            pin_sink_tokens=self.config.pin_sink_tokens,
+            sharpness_threshold=self.config.sharpness_threshold,
+            carrier_decay=self.config.carrier_decay,
+            use_log_count_bias=self.config.use_log_count_bias,
+            use_index_correction=self.config.use_index_correction,
+            top1_mass_threshold=self.config.top1_mass_threshold,
+        )
+        copy = CrystallizedAttentionLayerState(
+            layer_idx=self.layer_idx,
+            num_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            sharp_kv_heads=list(self.sharp_kv_heads),
+            diffuse_kv_heads=list(self.diffuse_kv_heads),
+            config=cfg,
+            dtype=self.dtype,
+            device=self.device,
+        )
+        copy.ward_archive = self.ward_archive.clone() if self.ward_archive is not None else None
+        copy.carrier = self.carrier.clone() if self.carrier is not None else None
+        return copy
+
+    def to_bytes(self) -> bytes:
+        """Serialize layer state to a compact, pickle-free binary payload."""
+        if self.dtype not in _DTYPE_TO_CODE:
+            raise ValueError(f"Unsupported dtype for serialization: {self.dtype}")
+        dtype_code = _DTYPE_TO_CODE[self.dtype]
+        ward_bytes = self.ward_archive.to_bytes() if self.ward_archive is not None else b""
+        carrier_bytes = self.carrier.to_bytes() if self.carrier is not None else b""
+        header = struct.pack(
+            _CALS_HEADER_FMT,
+            _CALS_MAGIC,
+            _CALS_VERSION,
+            dtype_code,
+            self.layer_idx,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            len(self.sharp_kv_heads),
+            len(self.diffuse_kv_heads),
+            len(ward_bytes),
+            len(carrier_bytes),
+            self.config.pin_sink_tokens,
+            self.config.ward_atoms,
+            self.config.frontier_tokens,
+            float(self.config.sharpness_threshold),
+            float(self.config.carrier_decay),
+            float(self.config.top1_mass_threshold),
+            1 if self.config.use_log_count_bias else 0,
+            1 if self.config.use_index_correction else 0,
+        )
+        parts = [header]
+        if self.sharp_kv_heads:
+            parts.append(struct.pack(f"<{len(self.sharp_kv_heads)}I", *self.sharp_kv_heads))
+        if self.diffuse_kv_heads:
+            parts.append(struct.pack(f"<{len(self.diffuse_kv_heads)}I", *self.diffuse_kv_heads))
+        if ward_bytes:
+            parts.append(ward_bytes)
+        if carrier_bytes:
+            parts.append(carrier_bytes)
+        return b"".join(parts)
+
+    @classmethod
+    def from_bytes(
+        cls,
+        data: bytes,
+        device: Union[str, torch.device] = "cpu",
+    ) -> "CrystallizedAttentionLayerState":
+        """Deserialize layer state from bytes produced by `to_bytes()`."""
+        header_size = struct.calcsize(_CALS_HEADER_FMT)
+        if len(data) < header_size:
+            raise ValueError("Truncated CrystallizedAttentionLayerState payload")
+        (
+            magic,
+            version,
+            dtype_code,
+            layer_idx,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            n_sharp_kv,
+            n_diffuse_kv,
+            ward_len,
+            carrier_len,
+            s_cap,
+            r_cap,
+            f_cap,
+            sharpness_threshold,
+            carrier_decay,
+            top1_mass_threshold,
+            use_log_count_bias,
+            use_index_correction,
+        ) = struct.unpack(_CALS_HEADER_FMT, data[:header_size])
+
+        if magic != _CALS_MAGIC:
+            raise ValueError(f"Invalid CrystallizedAttentionLayerState magic: {magic!r}")
+        if version != _CALS_VERSION:
+            raise ValueError(f"Unsupported CrystallizedAttentionLayerState version: {version}")
+        if dtype_code not in _CODE_TO_DTYPE:
+            raise ValueError(f"Unknown dtype code: {dtype_code}")
+
+        dtype = _CODE_TO_DTYPE[dtype_code]
+        cfg = CrystallizedConfig(
+            frontier_tokens=f_cap,
+            ward_atoms=r_cap,
+            pin_sink_tokens=s_cap,
+            sharpness_threshold=sharpness_threshold,
+            carrier_decay=carrier_decay,
+            use_log_count_bias=bool(use_log_count_bias),
+            use_index_correction=bool(use_index_correction),
+            top1_mass_threshold=top1_mass_threshold,
+        )
+        view = memoryview(data)
+        off = header_size
+
+        sharp_kv: List[int] = []
+        if n_sharp_kv > 0:
+            sz = 4 * n_sharp_kv
+            sharp_kv = list(struct.unpack(f"<{n_sharp_kv}I", view[off : off + sz]))
+            off += sz
+
+        diffuse_kv: List[int] = []
+        if n_diffuse_kv > 0:
+            sz = 4 * n_diffuse_kv
+            diffuse_kv = list(struct.unpack(f"<{n_diffuse_kv}I", view[off : off + sz]))
+            off += sz
+
+        layer = cls(
+            layer_idx=layer_idx,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            sharp_kv_heads=sharp_kv,
+            diffuse_kv_heads=diffuse_kv,
+            config=cfg,
+            dtype=dtype,
+            device=device,
+        )
+        if ward_len > 0:
+            layer.ward_archive = PinnedSinkWardArchive.from_bytes(
+                bytes(view[off : off + ward_len]), device=device
+            )
+            off += ward_len
+        else:
+            layer.ward_archive = None
+
+        if carrier_len > 0:
+            layer.carrier = FixedStateCarrier.from_bytes(
+                bytes(view[off : off + carrier_len]), device=device
+            )
+            off += carrier_len
+        else:
+            layer.carrier = None
+
+        return layer
+
+
+_CALS_MAGIC = b"CALS"
+_CALS_VERSION = 1
+_CALS_HEADER_FMT = "<4sBBIIIIIIIIIIIdddBB"
+
+_CMST_MAGIC = b"CMST"
+_CMST_VERSION = 1
+_CMST_HEADER_FMT = "<4sBQIIIIIdddBB"
+
 
 @dataclass
 class CrystallizedModelState:
@@ -1444,6 +1816,181 @@ class CrystallizedModelState:
         """Total deduplicated physical byte footprint (strictly O(1) w.r.t. sequence length L)."""
         return self.full_attention_bytes() + self.linear_attention_bytes()
 
+    def clone(self) -> "CrystallizedModelState":
+        """Return a deep copy of this model state with all layer/recurrent tensors cloned."""
+        cfg = CrystallizedConfig(
+            frontier_tokens=self.config.frontier_tokens,
+            ward_atoms=self.config.ward_atoms,
+            pin_sink_tokens=self.config.pin_sink_tokens,
+            sharpness_threshold=self.config.sharpness_threshold,
+            carrier_decay=self.config.carrier_decay,
+            use_log_count_bias=self.config.use_log_count_bias,
+            use_index_correction=self.config.use_index_correction,
+            top1_mass_threshold=self.config.top1_mass_threshold,
+        )
+        full_copy = {idx: layer.clone() for idx, layer in self.full_attn_layers.items()}
+        linear_copy = {
+            idx: (s0.detach().contiguous().clone(), s1.detach().contiguous().clone())
+            for idx, (s0, s1) in self.linear_attn_states.items()
+        }
+        reports_copy = {
+            idx: HeadSharpnessReport(
+                sharp_head_indices=list(rep.sharp_head_indices),
+                diffuse_head_indices=list(rep.diffuse_head_indices),
+                mean_norm_entropy=rep.mean_norm_entropy.detach().clone(),
+                mean_top1_mass=rep.mean_top1_mass.detach().clone(),
+                sharpness_threshold=rep.sharpness_threshold,
+                top1_mass_threshold=rep.top1_mass_threshold,
+            )
+            for idx, rep in self.head_reports.items()
+        }
+        last_logits_copy = self.last_logits.detach().clone() if self.last_logits is not None else None
+        return CrystallizedModelState(
+            config=cfg,
+            full_attn_layers=full_copy,
+            linear_attn_states=linear_copy,
+            head_reports=reports_copy,
+            total_tokens_seen=int(self.total_tokens_seen),
+            last_logits=last_logits_copy,
+        )
+
+    def to_bytes(self) -> bytes:
+        """Serialize full model state to a compact, pickle-free binary payload.
+
+        Serializes `config`, `total_tokens_seen`, all `full_attn_layers`, and all
+        `linear_attn_states` (`head_reports` and `last_logits` are ephemeral/optional).
+        """
+        header = struct.pack(
+            _CMST_HEADER_FMT,
+            _CMST_MAGIC,
+            _CMST_VERSION,
+            int(self.total_tokens_seen),
+            len(self.full_attn_layers),
+            len(self.linear_attn_states),
+            self.config.pin_sink_tokens,
+            self.config.ward_atoms,
+            self.config.frontier_tokens,
+            float(self.config.sharpness_threshold),
+            float(self.config.carrier_decay),
+            float(self.config.top1_mass_threshold),
+            1 if self.config.use_log_count_bias else 0,
+            1 if self.config.use_index_correction else 0,
+        )
+        parts: List[bytes] = [header]
+
+        for idx in sorted(self.full_attn_layers.keys()):
+            layer_bytes = self.full_attn_layers[idx].to_bytes()
+            parts.append(struct.pack("<II", int(idx), len(layer_bytes)))
+            parts.append(layer_bytes)
+
+        for idx in sorted(self.linear_attn_states.keys()):
+            state_pair = self.linear_attn_states[idx]
+            parts.append(struct.pack("<IB", int(idx), len(state_pair)))
+            for t in state_pair:
+                if t.dtype not in _DTYPE_TO_CODE:
+                    raise ValueError(f"Unsupported linear-attention state dtype: {t.dtype}")
+                dtype_code = _DTYPE_TO_CODE[t.dtype]
+                ndim = int(t.ndim)
+                raw = _tensor_to_raw_bytes(t)
+                parts.append(struct.pack("<BB", dtype_code, ndim))
+                if ndim > 0:
+                    parts.append(struct.pack(f"<{ndim}I", *t.shape))
+                parts.append(struct.pack("<I", len(raw)))
+                if raw:
+                    parts.append(raw)
+
+        return b"".join(parts)
+
+    @classmethod
+    def from_bytes(
+        cls,
+        data: bytes,
+        device: Union[str, torch.device] = "cpu",
+    ) -> "CrystallizedModelState":
+        """Deserialize full model state from bytes produced by `to_bytes()`."""
+        header_size = struct.calcsize(_CMST_HEADER_FMT)
+        if len(data) < header_size:
+            raise ValueError("Truncated CrystallizedModelState payload")
+        (
+            magic,
+            version,
+            total_tokens_seen,
+            n_full_layers,
+            n_linear_layers,
+            s_cap,
+            r_cap,
+            f_cap,
+            sharpness_threshold,
+            carrier_decay,
+            top1_mass_threshold,
+            use_log_count_bias,
+            use_index_correction,
+        ) = struct.unpack(_CMST_HEADER_FMT, data[:header_size])
+
+        if magic != _CMST_MAGIC:
+            raise ValueError(f"Invalid CrystallizedModelState magic: {magic!r}")
+        if version != _CMST_VERSION:
+            raise ValueError(f"Unsupported CrystallizedModelState version: {version}")
+
+        cfg = CrystallizedConfig(
+            frontier_tokens=f_cap,
+            ward_atoms=r_cap,
+            pin_sink_tokens=s_cap,
+            sharpness_threshold=sharpness_threshold,
+            carrier_decay=carrier_decay,
+            use_log_count_bias=bool(use_log_count_bias),
+            use_index_correction=bool(use_index_correction),
+            top1_mass_threshold=top1_mass_threshold,
+        )
+        dev = torch.device(device)
+        view = memoryview(data)
+        off = header_size
+
+        full_layers: Dict[int, CrystallizedAttentionLayerState] = {}
+        for _ in range(n_full_layers):
+            layer_idx, layer_len = struct.unpack("<II", view[off : off + 8])
+            off += 8
+            full_layers[int(layer_idx)] = CrystallizedAttentionLayerState.from_bytes(
+                bytes(view[off : off + layer_len]), device=device
+            )
+            off += layer_len
+
+        linear_states: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+        for _ in range(n_linear_layers):
+            layer_idx, n_tensors = struct.unpack("<IB", view[off : off + 5])
+            off += 5
+            tensors: List[torch.Tensor] = []
+            for _ in range(n_tensors):
+                dtype_code, ndim = struct.unpack("<BB", view[off : off + 2])
+                off += 2
+                if dtype_code not in _CODE_TO_DTYPE:
+                    raise ValueError(f"Unknown dtype code: {dtype_code}")
+                dtype = _CODE_TO_DTYPE[dtype_code]
+                if ndim > 0:
+                    shape = tuple(struct.unpack(f"<{ndim}I", view[off : off + 4 * ndim]))
+                    off += 4 * ndim
+                else:
+                    shape = ()
+                (raw_len,) = struct.unpack("<I", view[off : off + 4])
+                off += 4
+                t, next_off = _raw_bytes_to_tensor(view, off, shape, dtype)
+                if next_off - off != raw_len:
+                    raise ValueError(
+                        f"Linear state tensor byte-length mismatch: expected {raw_len}, read {next_off - off}"
+                    )
+                off = next_off
+                tensors.append(t.to(device=dev))
+            linear_states[int(layer_idx)] = tuple(tensors)  # type: ignore[assignment]
+
+        return cls(
+            config=cfg,
+            full_attn_layers=full_layers,
+            linear_attn_states=linear_states,
+            head_reports={},
+            total_tokens_seen=int(total_tokens_seen),
+            last_logits=None,
+        )
+
 
 def _partition_kv_heads_from_report(
     report: HeadSharpnessReport, num_heads: int, num_kv_heads: int
@@ -1462,65 +2009,155 @@ def _partition_kv_heads_from_report(
     return sharp_kv, diffuse_kv
 
 
+def _resolve_backbone(model: nn.Module) -> nn.Module:
+    """Unwrap standard HuggingFace CausalLM `model.model` backbone when present, else return `model`."""
+    if (
+        hasattr(model, "model")
+        and hasattr(model.model, "layers")
+        and hasattr(model.model, "embed_tokens")
+    ):
+        return model.model
+    if hasattr(model, "embed_tokens") and hasattr(model, "layers"):
+        return model
+    raise ValueError(
+        "Model must expose `embed_tokens` and `layers` (directly or via `model.model`), "
+        "plus `norm` and `lm_head` (e.g. Qwen4HybridMiniModel or HuggingFace CausalLM)."
+    )
+
+
+def _resolve_attn_meta(model: nn.Module, attn: nn.Module) -> Tuple[int, int, int, float]:
+    """Resolve `(n_heads, n_kv_heads, head_dim, rope_theta)` from `attn` or `model.config`."""
+    cfg = getattr(model, "config", None)
+    if cfg is not None and getattr(cfg, "text_config", None) is not None:
+        cfg = cfg.text_config
+    attn_cfg = getattr(attn, "config", None)
+
+    def _first_int(*vals: Any) -> Optional[int]:
+        for v in vals:
+            if isinstance(v, int) and v > 0:
+                return int(v)
+        return None
+
+    n_heads = _first_int(
+        getattr(attn, "n_heads", None),
+        getattr(attn, "num_heads", None),
+        getattr(attn, "num_attention_heads", None),
+        getattr(attn_cfg, "num_attention_heads", None) if attn_cfg is not None else None,
+        getattr(cfg, "num_attention_heads", None) if cfg is not None else None,
+    )
+    head_dim = _first_int(
+        getattr(attn, "head_dim", None),
+        getattr(attn_cfg, "head_dim", None) if attn_cfg is not None else None,
+        getattr(cfg, "head_dim", None) if cfg is not None else None,
+    )
+    if head_dim is None and n_heads is not None:
+        q_proj = getattr(attn, "q_proj", None)
+        if q_proj is not None and hasattr(q_proj, "out_features"):
+            head_dim = int(q_proj.out_features) // n_heads
+        elif cfg is not None and isinstance(getattr(cfg, "hidden_size", None), int):
+            head_dim = int(cfg.hidden_size) // n_heads
+    if n_heads is None and head_dim is not None:
+        q_proj = getattr(attn, "q_proj", None)
+        if q_proj is not None and hasattr(q_proj, "out_features"):
+            n_heads = int(q_proj.out_features) // head_dim
+    if n_heads is None or head_dim is None:
+        raise ValueError(
+            f"Could not resolve attention head metadata (n_heads={n_heads}, head_dim={head_dim}) "
+            f"from {type(attn).__name__} or model.config"
+        )
+
+    n_kv_heads = _first_int(
+        getattr(attn, "n_kv_heads", None),
+        getattr(attn, "num_key_value_heads", None),
+        getattr(attn_cfg, "num_key_value_heads", None) if attn_cfg is not None else None,
+        getattr(cfg, "num_key_value_heads", None) if cfg is not None else None,
+    )
+    if n_kv_heads is None:
+        k_proj = getattr(attn, "k_proj", None)
+        if k_proj is not None and hasattr(k_proj, "out_features"):
+            n_kv_heads = int(k_proj.out_features) // head_dim
+        else:
+            n_kv_heads = n_heads
+
+    rope_theta: float = 10000.0
+    for candidate in (
+        getattr(attn, "rope_theta", None),
+        getattr(attn_cfg, "rope_theta", None) if attn_cfg is not None else None,
+        getattr(cfg, "rope_theta", None) if cfg is not None else None,
+    ):
+        if isinstance(candidate, (int, float)) and candidate > 0:
+            rope_theta = float(candidate)
+            break
+
+    return n_heads, n_kv_heads, head_dim, rope_theta
+
+
+def _normalize_token_ids(token_ids: torch.Tensor, fn_name: str) -> torch.Tensor:
+    """Normalize 1D [L] or 2D [1, L] token IDs to 2D [1, L]."""
+    if token_ids.ndim == 1:
+        return token_ids.unsqueeze(0)
+    if token_ids.ndim == 2:
+        if token_ids.shape[0] != 1:
+            raise ValueError(f"{fn_name} supports batch size 1, got {tuple(token_ids.shape)}")
+        return token_ids
+    raise ValueError(f"Expected 1D [L] or 2D [1, L] token_ids, got {tuple(token_ids.shape)}")
+
+
 @torch.no_grad()
-def crystallize_model_prefill(
+def _stream_tokens_into_state(
     model: nn.Module,
-    token_ids: torch.Tensor,
-    config: Optional[CrystallizedConfig] = None,
+    state: CrystallizedModelState,
+    ids: torch.Tensor,
     chunk_size: int = 128,
 ) -> CrystallizedModelState:
-    """Stream `token_ids` through a hybrid model (`Qwen4HybridMiniModel`) with zero gradients
-    and strictly O(1) constant memory regardless of sequence length `L`.
-
-    - Linear-attention (`GatedDeltaNetAttention`) layers carry their fixed-shape
-      recurrent state `[1, H, d_h, d_h]`.
-    - Full-attention (`GQAAttention`) layers classify heads on the first chunk via
-      `classify_head_sharpness` and maintain `CrystallizedAttentionLayerState`
-      (`PinnedSinkWardArchive` for sharp heads, `FixedStateCarrier` for diffuse heads).
-    """
-    cfg = config or CrystallizedConfig()
-    if token_ids.ndim == 1:
-        ids = token_ids.unsqueeze(0)
-    elif token_ids.ndim == 2:
-        if token_ids.shape[0] != 1:
-            raise ValueError(f"crystallize_model_prefill supports batch size 1, got {tuple(token_ids.shape)}")
-        ids = token_ids
-    else:
-        raise ValueError(f"Expected 1D [L] or 2D [1, L] token_ids, got {tuple(token_ids.shape)}")
-
-    if not hasattr(model, "embed_tokens") or not hasattr(model, "layers"):
-        raise ValueError("Model must expose `embed_tokens`, `layers`, `norm`, and `lm_head` (e.g. Qwen4HybridMiniModel)")
+    """Stream `ids` `[1, L_new]` into `state` in-place starting at `state.total_tokens_seen`."""
+    backbone = _resolve_backbone(model)
+    norm_mod = getattr(backbone, "norm", getattr(model, "norm", None))
+    lm_head = getattr(model, "lm_head", getattr(backbone, "lm_head", None))
+    if norm_mod is None or lm_head is None:
+        raise ValueError("Model must expose `norm` and `lm_head` (directly or via `model.model`).")
 
     param_ref = next(model.parameters())
     model_device = param_ref.device
     model_dtype = param_ref.dtype
     ids = ids.to(device=model_device)
 
-    total_len = int(ids.shape[1])
+    new_len = int(ids.shape[1])
+    if new_len == 0:
+        return state
+
+    cfg = state.config
     step = max(1, int(chunk_size))
     if cfg.frontier_tokens > 0:
         step = min(step, cfg.frontier_tokens)
 
-    state = CrystallizedModelState(config=cfg)
-    last_token_logits: Optional[torch.Tensor] = None
+    base_offset = int(state.total_tokens_seen)
+    last_token_logits: Optional[torch.Tensor] = state.last_logits
 
-    for pos_offset in range(0, total_len, step):
-        chunk = ids[:, pos_offset : pos_offset + step]
+    for rel_offset in range(0, new_len, step):
+        pos_offset = base_offset + rel_offset
+        chunk = ids[:, rel_offset : rel_offset + step]
         c_len = int(chunk.shape[1])
-        x = model.embed_tokens(chunk)  # [1, C, D]
+        x = backbone.embed_tokens(chunk)  # [1, C, D]
         q_pos = torch.arange(pos_offset, pos_offset + c_len, device=model_device, dtype=torch.float32)
 
-        for idx, layer in enumerate(model.layers):
+        for idx, layer in enumerate(backbone.layers):
             h = layer.input_layernorm(x)
             if getattr(layer, "self_attn", None) is not None:
                 attn = layer.self_attn
+                n_heads, n_kv_heads, head_dim, rope_theta = _resolve_attn_meta(model, attn)
                 bsz, seq_len, _ = h.shape
-                q = attn.q_proj(h).view(bsz, seq_len, attn.n_heads, attn.head_dim).transpose(1, 2)
-                k = attn.k_proj(h).view(bsz, seq_len, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
-                v = attn.v_proj(h).view(bsz, seq_len, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
+                q = attn.q_proj(h).view(bsz, seq_len, n_heads, head_dim).transpose(1, 2)
+                k = attn.k_proj(h).view(bsz, seq_len, n_kv_heads, head_dim).transpose(1, 2)
+                v = attn.v_proj(h).view(bsz, seq_len, n_kv_heads, head_dim).transpose(1, 2)
 
-                q = _apply_rope(q, pos_offset, attn.rope_theta)
-                k = _apply_rope(k, pos_offset, attn.rope_theta)
+                if getattr(attn, "q_norm", None) is not None:
+                    q = attn.q_norm(q)
+                if getattr(attn, "k_norm", None) is not None:
+                    k = attn.k_norm(k)
+
+                q = _apply_rope(q, pos_offset, rope_theta)
+                k = _apply_rope(k, pos_offset, rope_theta)
 
                 if idx not in state.full_attn_layers:
                     report = classify_head_sharpness(
@@ -1531,13 +2168,13 @@ def crystallize_model_prefill(
                     )
                     state.head_reports[idx] = report
                     sharp_kv, diffuse_kv = _partition_kv_heads_from_report(
-                        report, attn.n_heads, attn.n_kv_heads
+                        report, n_heads, n_kv_heads
                     )
                     state.full_attn_layers[idx] = CrystallizedAttentionLayerState(
                         layer_idx=idx,
-                        num_heads=attn.n_heads,
-                        num_kv_heads=attn.n_kv_heads,
-                        head_dim=attn.head_dim,
+                        num_heads=n_heads,
+                        num_kv_heads=n_kv_heads,
+                        head_dim=head_dim,
                         sharp_kv_heads=sharp_kv,
                         diffuse_kv_heads=diffuse_kv,
                         config=cfg,
@@ -1548,7 +2185,7 @@ def crystallize_model_prefill(
                 layer_state = state.full_attn_layers[idx]
                 layer_state.update(k, v)
                 attn_heads = layer_state.attend(q, query_pos=q_pos)
-                attn_flat = attn_heads.transpose(1, 2).contiguous().view(bsz, seq_len, attn.n_heads * attn.head_dim)
+                attn_flat = attn_heads.transpose(1, 2).contiguous().view(bsz, seq_len, n_heads * head_dim)
                 attn_out = attn.o_proj(attn_flat)
             else:
                 linear_attn = layer.linear_attn
@@ -1563,15 +2200,56 @@ def crystallize_model_prefill(
                 )
 
             x = x + attn_out
-            x = x + layer.mlp(layer.post_attention_layernorm(x))
+            mlp_res = layer.mlp(layer.post_attention_layernorm(x))
+            mlp_out = mlp_res[0] if isinstance(mlp_res, tuple) else mlp_res
+            x = x + mlp_out
 
         # Keep only the final token's logits so state stays strictly O(1)
-        last_h = model.norm(x[:, -1:, :])
-        last_token_logits = model.lm_head(last_h).detach()
+        last_h = norm_mod(x[:, -1:, :])
+        last_token_logits = lm_head(last_h).detach()
 
-    state.total_tokens_seen = total_len
+    state.total_tokens_seen = base_offset + new_len
     state.last_logits = last_token_logits
     return state
+
+
+@torch.no_grad()
+def crystallize_model_prefill(
+    model: nn.Module,
+    token_ids: torch.Tensor,
+    config: Optional[CrystallizedConfig] = None,
+    chunk_size: int = 128,
+) -> CrystallizedModelState:
+    """Stream `token_ids` through a hybrid or HuggingFace CausalLM model with zero gradients
+    and strictly O(1) constant memory regardless of sequence length `L`.
+
+    - Linear-attention (`GatedDeltaNetAttention`) layers carry their fixed-shape
+      recurrent state `[1, H, d_h, d_h]`.
+    - Full-attention (`GQAAttention` / HF `self_attn`) layers classify heads on the first chunk
+      via `classify_head_sharpness` and maintain `CrystallizedAttentionLayerState`
+      (`PinnedSinkWardArchive` for sharp heads, `FixedStateCarrier` for diffuse heads).
+    """
+    cfg = config or CrystallizedConfig()
+    ids = _normalize_token_ids(token_ids, "crystallize_model_prefill")
+    state = CrystallizedModelState(config=cfg)
+    return _stream_tokens_into_state(model, state, ids, chunk_size=chunk_size)
+
+
+@torch.no_grad()
+def crystallize_model_append(
+    model: nn.Module,
+    state: CrystallizedModelState,
+    new_token_ids: torch.Tensor,
+    chunk_size: int = 128,
+) -> CrystallizedModelState:
+    """Incrementally stream `new_token_ids` onto a cloned copy of `state` starting at `state.total_tokens_seen`.
+
+    The input `state` is never mutated; a new `CrystallizedModelState` is returned with updated
+    `full_attn_layers`, `linear_attn_states`, `total_tokens_seen`, and `last_logits`.
+    """
+    ids = _normalize_token_ids(new_token_ids, "crystallize_model_append")
+    new_state = state.clone()
+    return _stream_tokens_into_state(model, new_state, ids, chunk_size=chunk_size)
 
 
 @torch.no_grad()
@@ -1589,17 +2267,12 @@ def crystallize_model_query(
     Returns:
         logits tensor of shape `[1, Q, V]`.
     """
-    if query_ids.ndim == 1:
-        ids = query_ids.unsqueeze(0)
-    elif query_ids.ndim == 2:
-        if query_ids.shape[0] != 1:
-            raise ValueError(f"crystallize_model_query supports batch size 1, got {tuple(query_ids.shape)}")
-        ids = query_ids
-    else:
-        raise ValueError(f"Expected 1D [Q] or 2D [1, Q] query_ids, got {tuple(query_ids.shape)}")
-
-    if not hasattr(model, "embed_tokens") or not hasattr(model, "layers"):
-        raise ValueError("Model must expose `embed_tokens`, `layers`, `norm`, and `lm_head` (e.g. Qwen4HybridMiniModel)")
+    ids = _normalize_token_ids(query_ids, "crystallize_model_query")
+    backbone = _resolve_backbone(model)
+    norm_mod = getattr(backbone, "norm", getattr(model, "norm", None))
+    lm_head = getattr(model, "lm_head", getattr(backbone, "lm_head", None))
+    if norm_mod is None or lm_head is None:
+        raise ValueError("Model must expose `norm` and `lm_head` (directly or via `model.model`).")
 
     param_ref = next(model.parameters())
     model_device = param_ref.device
@@ -1607,28 +2280,38 @@ def crystallize_model_query(
 
     pos_offset = int(state.total_tokens_seen)
     q_len = int(ids.shape[1])
-    x = model.embed_tokens(ids)  # [1, Q, D]
+    x = backbone.embed_tokens(ids)  # [1, Q, D]
     q_pos = torch.arange(pos_offset, pos_offset + q_len, device=model_device, dtype=torch.float32)
 
-    for idx, layer in enumerate(model.layers):
+    for idx, layer in enumerate(backbone.layers):
         h = layer.input_layernorm(x)
         if getattr(layer, "self_attn", None) is not None:
             attn = layer.self_attn
             layer_state = state.full_attn_layers.get(idx)
             if layer_state is not None:
+                n_heads, n_kv_heads, head_dim, rope_theta = _resolve_attn_meta(model, attn)
                 bsz, seq_len, _ = h.shape
-                q = attn.q_proj(h).view(bsz, seq_len, attn.n_heads, attn.head_dim).transpose(1, 2)
-                k = attn.k_proj(h).view(bsz, seq_len, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
-                v = attn.v_proj(h).view(bsz, seq_len, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
+                q = attn.q_proj(h).view(bsz, seq_len, n_heads, head_dim).transpose(1, 2)
+                k = attn.k_proj(h).view(bsz, seq_len, n_kv_heads, head_dim).transpose(1, 2)
+                v = attn.v_proj(h).view(bsz, seq_len, n_kv_heads, head_dim).transpose(1, 2)
 
-                q = _apply_rope(q, pos_offset, attn.rope_theta)
-                k = _apply_rope(k, pos_offset, attn.rope_theta)
+                if getattr(attn, "q_norm", None) is not None:
+                    q = attn.q_norm(q)
+                if getattr(attn, "k_norm", None) is not None:
+                    k = attn.k_norm(k)
+
+                q = _apply_rope(q, pos_offset, rope_theta)
+                k = _apply_rope(k, pos_offset, rope_theta)
 
                 attn_heads = layer_state.attend_with_query_kv(q, k, v, query_pos=q_pos)
-                attn_flat = attn_heads.transpose(1, 2).contiguous().view(bsz, seq_len, attn.n_heads * attn.head_dim)
+                attn_flat = attn_heads.transpose(1, 2).contiguous().view(bsz, seq_len, n_heads * head_dim)
                 attn_out = attn.o_proj(attn_flat)
             else:
-                attn_out, _ = attn(h, past_kv=None, pos_offset=pos_offset)
+                try:
+                    attn_res = attn(h, past_kv=None, pos_offset=pos_offset)
+                except TypeError:
+                    attn_res = attn(h)
+                attn_out = attn_res[0] if isinstance(attn_res, tuple) else attn_res
         else:
             linear_attn = layer.linear_attn
             attn_out, _ = linear_attn(
@@ -1638,7 +2321,9 @@ def crystallize_model_query(
             )
 
         x = x + attn_out
-        x = x + layer.mlp(layer.post_attention_layernorm(x))
+        mlp_res = layer.mlp(layer.post_attention_layernorm(x))
+        mlp_out = mlp_res[0] if isinstance(mlp_res, tuple) else mlp_res
+        x = x + mlp_out
 
-    logits = model.lm_head(model.norm(x)).detach()
+    logits = lm_head(norm_mod(x)).detach()
     return logits
