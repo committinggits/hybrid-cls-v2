@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import json
 import struct
 import time
@@ -710,13 +711,16 @@ class CLSV2Engine:
         query_ids: torch.Tensor,
         query_symbols: Optional[Sequence[str]] = None,
     ) -> CLSV2QueryResult:
-        """Serve a query from a materialized CLSV2Session with ZERO Hippocampus raw-token replay."""
+        """Serve a query `[B, Q]` (B >= 1) or `[Q]` from a materialized CLSV2Session with ZERO Hippocampus raw-token replay."""
         t0 = time.perf_counter()
 
         if query_ids.ndim == 1:
             query_ids = query_ids.unsqueeze(0)
-        if query_ids.ndim != 2 or query_ids.shape[0] != 1:
-            raise ValueError(f"Expected query_ids shape [1, Q] or [Q], got {tuple(query_ids.shape)}")
+        if query_ids.ndim != 2 or query_ids.shape[0] < 1:
+            raise ValueError(
+                f"Expected query_ids shape [B, Q] (B >= 1) or [Q], got {tuple(query_ids.shape)}"
+            )
+        bsz = int(query_ids.shape[0])
 
         device = query_ids.device
         spill = session.register.spill_summary(query_symbols=query_symbols)
@@ -727,6 +731,24 @@ class CLSV2Engine:
         if self.config.session_cache_kv and session.hippocampus_token_count > 0:
             past_kv = session.hippocampus_kv.materialize_for_query(device=device)
             if past_kv is not None:
+                if bsz > 1 and isinstance(past_kv, (list, tuple)):
+                    expanded_kv = []
+                    for pair in past_kv:
+                        if (
+                            isinstance(pair, tuple)
+                            and len(pair) == 2
+                            and isinstance(pair[0], torch.Tensor)
+                            and isinstance(pair[1], torch.Tensor)
+                        ):
+                            k, v = pair
+                            if k.ndim >= 1 and k.shape[0] == 1:
+                                k = k.expand(bsz, *k.shape[1:])
+                            if v.ndim >= 1 and v.shape[0] == 1:
+                                v = v.expand(bsz, *v.shape[1:])
+                            expanded_kv.append((k, v))
+                        else:
+                            expanded_kv.append(pair)
+                    past_kv = expanded_kv if isinstance(past_kv, list) else tuple(expanded_kv)
                 used_kv_cache = True
                 pos_offset = session.hippocampus_token_count
 
@@ -769,6 +791,72 @@ class CLSV2Engine:
             repo_id=session.repo_id,
         )
 
+    def _compute_fast_noise_mask(
+        self,
+        token_ids: torch.Tensor,
+        source_text: Optional[str] = None,
+    ) -> torch.Tensor:
+        """Compute an O(L) CPU-only Regime-3 sustained noise mask with zero model forward passes."""
+        from .router import _compute_empirical_bpb, _detect_structural_noise_char_mask
+        from .semantic_salience import compute_flanking_ambient
+
+        ids_1d = token_ids[0] if token_ids.ndim == 2 else token_ids
+        L = int(ids_1d.shape[0])
+        if L == 0:
+            return torch.zeros(0, dtype=torch.bool)
+
+        tok_list = ids_1d.detach().cpu().tolist()
+        inferred_text = source_text
+        source_bytes: Optional[bytes] = None
+        if source_text is not None:
+            source_bytes = source_text.encode("utf-8", errors="ignore")
+        elif max(tok_list) < 256:
+            source_bytes = bytes(tok_list)
+            printable = sum(
+                1 for b in source_bytes[: min(L, 4096)] if (32 <= b <= 126) or b in (9, 10, 13)
+            )
+            if printable / max(min(L, 4096), 1) >= 0.85:
+                inferred_text = source_bytes.decode("utf-8", errors="ignore")
+
+        emp_bpb, _ = _compute_empirical_bpb(tok_list, source_bytes)
+        ambient = compute_flanking_ambient(
+            emp_bpb,
+            flank_inner=int(self.config.flank_inner),
+            flank_outer=int(self.config.flank_outer),
+        )
+
+        use_plugins = getattr(self.config, "salience_mode", "hybrid") in ("plugins", "hybrid")
+        if inferred_text and use_plugins:
+            char_noise = _detect_structural_noise_char_mask(inferred_text)
+            c_len_txt = len(inferred_text)
+            if c_len_txt > 0:
+                if c_len_txt == L:
+                    struct_noise_tok = torch.tensor(list(char_noise), dtype=torch.uint8) > 0
+                else:
+                    scale = float(c_len_txt) / float(L)
+                    c_pref = [0] * (c_len_txt + 1)
+                    acc = 0
+                    for idx_c, b_val in enumerate(char_noise):
+                        acc += b_val
+                        c_pref[idx_c + 1] = acc
+                    tok_flags = [False] * L
+                    for ti in range(L):
+                        c0 = min(c_len_txt, int(ti * scale))
+                        c1 = min(c_len_txt, max(c0 + 1, int((ti + 1) * scale)))
+                        if (c_pref[c1] - c_pref[c0]) * 2 >= (c1 - c0):
+                            tok_flags[ti] = True
+                    struct_noise_tok = torch.tensor(tok_flags, dtype=torch.bool)
+                ambient = torch.where(
+                    struct_noise_tok,
+                    torch.maximum(
+                        ambient,
+                        torch.full_like(ambient, float(self.config.tau_noise_bpb) + 2.0),
+                    ),
+                    ambient,
+                )
+
+        return ambient > float(self.config.tau_noise_bpb)
+
     @torch.no_grad()
     def prefill_crystallized(
         self,
@@ -776,8 +864,15 @@ class CLSV2Engine:
         token_ids: torch.Tensor,
         crystallized_config: Optional[CrystallizedConfig] = None,
         chunk_size: Optional[int] = None,
+        use_noise_gate: Optional[bool] = None,
+        source_text: Optional[str] = None,
     ) -> CrystallizedModelState:
-        """Zero-gradient, strictly O(1) Crystallized Attention streaming prefill."""
+        """Zero-gradient, strictly O(1) Crystallized Attention streaming prefill.
+
+        When `use_noise_gate` is True (or `None` with `attention_mode == "hybrid_crystallized"`),
+        computes a zero-forward-pass O(L) Regime-3 noise mask via empirical bpb + flanking ambient
+        gating and passes it to `crystallize_model_prefill(..., noise_mask=noise_mask)`.
+        """
         if self.config.fp32_router_guard:
             enforce_fp32_routers(model, strict=False)
 
@@ -791,6 +886,26 @@ class CLSV2Engine:
             )
 
         eff_chunk_size = int(self.config.chunk_size if chunk_size is None else chunk_size)
+        noise_gate_enabled = (
+            self.config.attention_mode == "hybrid_crystallized"
+            if use_noise_gate is None
+            else bool(use_noise_gate)
+        )
+        noise_mask: Optional[torch.Tensor] = None
+        if noise_gate_enabled:
+            noise_mask = self._compute_fast_noise_mask(token_ids, source_text=source_text)
+
+        if (
+            noise_mask is not None
+            and "noise_mask" in inspect.signature(crystallize_model_prefill).parameters
+        ):
+            return crystallize_model_prefill(
+                model=model,
+                token_ids=token_ids,
+                config=cfg,
+                chunk_size=eff_chunk_size,
+                noise_mask=noise_mask,
+            )
         return crystallize_model_prefill(
             model=model,
             token_ids=token_ids,
@@ -805,8 +920,14 @@ class CLSV2Engine:
         state: CrystallizedModelState,
         query_ids: torch.Tensor,
     ) -> Tuple[torch.Tensor, float]:
-        """Serve a non-mutating query against a `CrystallizedModelState`, returning `(logits, query_ms)`."""
+        """Serve a non-mutating query `[B, Q]` (B >= 1) or `[Q]` against a `CrystallizedModelState`, returning `(logits, query_ms)`."""
         t0 = time.perf_counter()
+        if query_ids.ndim == 1:
+            query_ids = query_ids.unsqueeze(0)
+        if query_ids.ndim != 2 or query_ids.shape[0] < 1:
+            raise ValueError(
+                f"Expected query_ids shape [B, Q] (B >= 1) or [Q], got {tuple(query_ids.shape)}"
+            )
         logits = crystallize_model_query(
             model=model,
             state=state,

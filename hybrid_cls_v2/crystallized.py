@@ -26,6 +26,8 @@ Qwen4-MoE / `Qwen4HybridMiniModel`):
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import math
 import struct
 from dataclasses import dataclass, field
@@ -35,12 +37,30 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .hippocampus import QuantizedKVTensor, dequantize_tensor_kv, quantize_tensor_kv
 from .model_compat import _apply_rope
 
 
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+
+def _apply_rope_at_positions(
+    x: torch.Tensor,
+    positions: torch.Tensor,
+    theta: float = 10000.0,
+) -> torch.Tensor:
+    """Apply rotary position embeddings to `x` (`[..., T, D]`) at arbitrary float `positions` (`[..., T]`)."""
+    d_head = x.shape[-1]
+    half = d_head // 2
+    inv_freq = 1.0 / (float(theta) ** (torch.arange(0, half, device=x.device, dtype=torch.float32) / float(half)))
+    pos = positions.to(device=x.device, dtype=torch.float32)
+    freqs = pos.unsqueeze(-1) * inv_freq
+    cos = freqs.cos().to(dtype=x.dtype)
+    sin = freqs.sin().to(dtype=x.dtype)
+    x1, x2 = x[..., :half], x[..., half:]
+    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
 
 
 def _deduplicated_tensor_bytes(tensors: Iterable[Optional[torch.Tensor]]) -> int:
@@ -135,6 +155,7 @@ class CrystallizedConfig:
     use_log_count_bias: bool = True
     use_index_correction: bool = True
     top1_mass_threshold: float = 0.60
+    use_pre_rope_ward: bool = True
 
     def __post_init__(self) -> None:
         if self.frontier_tokens < 0:
@@ -271,8 +292,9 @@ def _positive_feature_map(x: torch.Tensor) -> torch.Tensor:
 
 
 _FSCA_MAGIC = b"FSCA"
-_FSCA_VERSION = 1
-_FSCA_HEADER_FMT = "<4sBBIIIIIIIIIIdddBB"
+_FSCA_VERSION = 2
+_FSCA_HEADER_V1_FMT = "<4sBBIIIIIIIIIIdddBB"
+_FSCA_HEADER_FMT = "<4sBBIIIIIIIIIIdddBBB"
 
 
 class FixedStateCarrier:
@@ -634,6 +656,7 @@ class FixedStateCarrier:
             use_log_count_bias=self.config.use_log_count_bias,
             use_index_correction=self.config.use_index_correction,
             top1_mass_threshold=self.config.top1_mass_threshold,
+            use_pre_rope_ward=self.config.use_pre_rope_ward,
         )
         copy = FixedStateCarrier(
             num_heads=self.num_heads,
@@ -680,6 +703,7 @@ class FixedStateCarrier:
             float(self.config.top1_mass_threshold),
             1 if self.config.use_log_count_bias else 0,
             1 if self.config.use_index_correction else 0,
+            1 if self.config.use_pre_rope_ward else 0,
         )
         parts = [
             header,
@@ -699,34 +723,64 @@ class FixedStateCarrier:
         device: Union[str, torch.device] = "cpu",
     ) -> "FixedStateCarrier":
         """Deserialize carrier from bytes produced by `to_bytes()`."""
-        header_size = struct.calcsize(_FSCA_HEADER_FMT)
-        if len(data) < header_size:
+        if len(data) < 6:
             raise ValueError("Truncated FixedStateCarrier payload")
-        (
-            magic,
-            version,
-            dtype_code,
-            num_heads,
-            head_dim,
-            value_dim,
-            s_cap,
-            r_cap,
-            f_cap,
-            active_sink,
-            active_frontier,
-            carrier_tokens,
-            total_tokens_seen,
-            sharpness_threshold,
-            carrier_decay,
-            top1_mass_threshold,
-            use_log_count_bias,
-            use_index_correction,
-        ) = struct.unpack(_FSCA_HEADER_FMT, data[:header_size])
-
+        magic, version = struct.unpack("<4sB", data[:5])
         if magic != _FSCA_MAGIC:
             raise ValueError(f"Invalid FixedStateCarrier magic: {magic!r}")
-        if version != _FSCA_VERSION:
+        if version == 1:
+            header_size = struct.calcsize(_FSCA_HEADER_V1_FMT)
+            if len(data) < header_size:
+                raise ValueError("Truncated FixedStateCarrier payload")
+            (
+                _,
+                _,
+                dtype_code,
+                num_heads,
+                head_dim,
+                value_dim,
+                s_cap,
+                r_cap,
+                f_cap,
+                active_sink,
+                active_frontier,
+                carrier_tokens,
+                total_tokens_seen,
+                sharpness_threshold,
+                carrier_decay,
+                top1_mass_threshold,
+                use_log_count_bias,
+                use_index_correction,
+            ) = struct.unpack(_FSCA_HEADER_V1_FMT, data[:header_size])
+            use_pre_rope_ward = True
+        elif version == _FSCA_VERSION:
+            header_size = struct.calcsize(_FSCA_HEADER_FMT)
+            if len(data) < header_size:
+                raise ValueError("Truncated FixedStateCarrier payload")
+            (
+                _,
+                _,
+                dtype_code,
+                num_heads,
+                head_dim,
+                value_dim,
+                s_cap,
+                r_cap,
+                f_cap,
+                active_sink,
+                active_frontier,
+                carrier_tokens,
+                total_tokens_seen,
+                sharpness_threshold,
+                carrier_decay,
+                top1_mass_threshold,
+                use_log_count_bias,
+                use_index_correction,
+                use_pre_rope_ward,
+            ) = struct.unpack(_FSCA_HEADER_FMT, data[:header_size])
+        else:
             raise ValueError(f"Unsupported FixedStateCarrier version: {version}")
+
         if dtype_code not in _CODE_TO_DTYPE:
             raise ValueError(f"Unknown dtype code: {dtype_code}")
 
@@ -740,6 +794,7 @@ class FixedStateCarrier:
             use_log_count_bias=bool(use_log_count_bias),
             use_index_correction=bool(use_index_correction),
             top1_mass_threshold=top1_mass_threshold,
+            use_pre_rope_ward=bool(use_pre_rope_ward),
         )
         carrier = cls(
             num_heads=num_heads,
@@ -781,8 +836,9 @@ class FixedStateCarrier:
 
 
 _PSWA_MAGIC = b"PSWA"
-_PSWA_VERSION = 1
-_PSWA_HEADER_FMT = "<4sBBIIIIIIIIIddBB"
+_PSWA_VERSION = 2
+_PSWA_HEADER_V1_FMT = "<4sBBIIIIIIIIIddBB"
+_PSWA_HEADER_FMT = "<4sBBIIIIIIIIIddddBBBBB"
 
 
 class PinnedSinkWardArchive:
@@ -807,12 +863,14 @@ class PinnedSinkWardArchive:
         config: Optional[CrystallizedConfig] = None,
         dtype: torch.dtype = torch.float32,
         device: Union[str, torch.device] = "cpu",
+        rope_theta: Optional[float] = None,
     ) -> None:
         self.num_heads = int(num_heads)
         self.head_dim = int(head_dim)
         self.config = config or CrystallizedConfig()
         self.dtype = dtype
         self.device = torch.device(device)
+        self.rope_theta: Optional[float] = float(rope_theta) if rope_theta is not None else None
 
         s_cap = self.config.pin_sink_tokens
         r_cap = self.config.ward_atoms
@@ -1107,6 +1165,9 @@ class PinnedSinkWardArchive:
         log_bias = torch.cat(bias_parts, dim=1)        # [H, M]
         pos_all = torch.cat(pos_parts, dim=1)          # [H, M]
 
+        if self.config.use_pre_rope_ward and self.rope_theta is not None:
+            k_all = _apply_rope_at_positions(k_all, pos_all, self.rope_theta)
+
         if n_rep > 1:
             k_all = k_all.repeat_interleave(n_rep, dim=0)
             v_all = v_all.repeat_interleave(n_rep, dim=0)
@@ -1228,6 +1289,9 @@ class PinnedSinkWardArchive:
         log_bias = torch.cat(bias_parts, dim=1)  # [H, M_total]
         pos_all = torch.cat(pos_parts, dim=1)    # [H, M_total]
 
+        if self.config.use_pre_rope_ward and self.rope_theta is not None:
+            k_all = _apply_rope_at_positions(k_all, pos_all, self.rope_theta)
+
         if n_rep > 1:
             k_all = k_all.repeat_interleave(n_rep, dim=1)
             v_all = v_all.repeat_interleave(n_rep, dim=1)
@@ -1285,6 +1349,7 @@ class PinnedSinkWardArchive:
             use_log_count_bias=self.config.use_log_count_bias,
             use_index_correction=self.config.use_index_correction,
             top1_mass_threshold=self.config.top1_mass_threshold,
+            use_pre_rope_ward=self.config.use_pre_rope_ward,
         )
         copy = PinnedSinkWardArchive(
             num_heads=self.num_heads,
@@ -1292,6 +1357,7 @@ class PinnedSinkWardArchive:
             config=cfg,
             dtype=self.dtype,
             device=self.device,
+            rope_theta=self.rope_theta,
         )
         copy.sink_k.copy_(self.sink_k)
         copy.sink_v.copy_(self.sink_v)
@@ -1308,11 +1374,21 @@ class PinnedSinkWardArchive:
         copy.active_frontier = int(self.active_frontier)
         return copy
 
-    def to_bytes(self) -> bytes:
-        """Serialize archive to a compact, pickle-free binary payload."""
+    def to_bytes(self, quantize_atoms_bits: Optional[int] = None) -> bytes:
+        """Serialize archive to a compact, pickle-free binary payload.
+
+        When `quantize_atoms_bits` is `4` or `8`, cold Ward `atom_k` and `atom_v`
+        are quantized symmetrically per-row (INT4/INT8) while pinned `sink_k/v`
+        and recent `frontier_k/v` remain exact.
+        """
         if self.dtype not in _DTYPE_TO_CODE:
             raise ValueError(f"Unsupported dtype for serialization: {self.dtype}")
+        if quantize_atoms_bits is not None and quantize_atoms_bits not in (4, 8):
+            raise ValueError(f"quantize_atoms_bits must be None, 4, or 8, got {quantize_atoms_bits}")
+        quant_bits = 0 if quantize_atoms_bits is None else int(quantize_atoms_bits)
         dtype_code = _DTYPE_TO_CODE[self.dtype]
+        has_rope_theta = 1 if self.rope_theta is not None else 0
+        rope_theta_val = float(self.rope_theta) if self.rope_theta is not None else 0.0
         header = struct.pack(
             _PSWA_HEADER_FMT,
             _PSWA_MAGIC,
@@ -1329,21 +1405,47 @@ class PinnedSinkWardArchive:
             self.active_frontier,
             float(self.config.sharpness_threshold),
             float(self.config.carrier_decay),
+            float(self.config.top1_mass_threshold),
+            rope_theta_val,
             1 if self.config.use_log_count_bias else 0,
             1 if self.config.use_index_correction else 0,
+            1 if self.config.use_pre_rope_ward else 0,
+            has_rope_theta,
+            quant_bits,
         )
-        parts = [
+        parts: List[bytes] = [
             header,
             _tensor_to_raw_bytes(self.sink_k),
             _tensor_to_raw_bytes(self.sink_v),
-            _tensor_to_raw_bytes(self.atom_k),
-            _tensor_to_raw_bytes(self.atom_v),
-            _tensor_to_raw_bytes(self.atom_counts),
-            _tensor_to_raw_bytes(self.atom_pos),
-            _tensor_to_raw_bytes(self.frontier_k),
-            _tensor_to_raw_bytes(self.frontier_v),
-            _tensor_to_raw_bytes(self.frontier_pos),
         ]
+        if quant_bits in (4, 8) and self.atom_k.numel() > 0:
+            qk = quantize_tensor_kv(self.atom_k, bits=quant_bits)
+            qv = quantize_tensor_kv(self.atom_v, bits=quant_bits)
+            qk_packed = _tensor_to_raw_bytes(qk.packed)
+            qv_packed = _tensor_to_raw_bytes(qv.packed)
+            parts.extend(
+                [
+                    struct.pack("<I", len(qk_packed)),
+                    qk_packed,
+                    _tensor_to_raw_bytes(qk.scales),
+                    struct.pack("<I", len(qv_packed)),
+                    qv_packed,
+                    _tensor_to_raw_bytes(qv.scales),
+                ]
+            )
+        else:
+            parts.append(_tensor_to_raw_bytes(self.atom_k))
+            parts.append(_tensor_to_raw_bytes(self.atom_v))
+
+        parts.extend(
+            [
+                _tensor_to_raw_bytes(self.atom_counts),
+                _tensor_to_raw_bytes(self.atom_pos),
+                _tensor_to_raw_bytes(self.frontier_k),
+                _tensor_to_raw_bytes(self.frontier_v),
+                _tensor_to_raw_bytes(self.frontier_pos),
+            ]
+        )
         return b"".join(parts)
 
     @classmethod
@@ -1352,33 +1454,71 @@ class PinnedSinkWardArchive:
         data: bytes,
         device: Union[str, torch.device] = "cpu",
     ) -> "PinnedSinkWardArchive":
-        """Deserialize archive from bytes produced by `to_bytes()`."""
-        header_size = struct.calcsize(_PSWA_HEADER_FMT)
-        if len(data) < header_size:
+        """Deserialize archive from bytes produced by `to_bytes()` (v1 and v2)."""
+        if len(data) < 6:
             raise ValueError("Truncated PinnedSinkWardArchive payload")
-        (
-            magic,
-            version,
-            dtype_code,
-            num_heads,
-            head_dim,
-            s_cap,
-            r_cap,
-            f_cap,
-            total_tokens_seen,
-            active_sink,
-            active_atoms,
-            active_frontier,
-            sharpness_threshold,
-            carrier_decay,
-            use_log_count_bias,
-            use_index_correction,
-        ) = struct.unpack(_PSWA_HEADER_FMT, data[:header_size])
-
+        magic, version = struct.unpack("<4sB", data[:5])
         if magic != _PSWA_MAGIC:
             raise ValueError(f"Invalid PinnedSinkWardArchive magic: {magic!r}")
-        if version != _PSWA_VERSION:
+        if version == 1:
+            header_size = struct.calcsize(_PSWA_HEADER_V1_FMT)
+            if len(data) < header_size:
+                raise ValueError("Truncated PinnedSinkWardArchive payload")
+            (
+                _,
+                _,
+                dtype_code,
+                num_heads,
+                head_dim,
+                s_cap,
+                r_cap,
+                f_cap,
+                total_tokens_seen,
+                active_sink,
+                active_atoms,
+                active_frontier,
+                sharpness_threshold,
+                carrier_decay,
+                use_log_count_bias,
+                use_index_correction,
+            ) = struct.unpack(_PSWA_HEADER_V1_FMT, data[:header_size])
+            top1_mass_threshold = 0.60
+            rope_theta: Optional[float] = None
+            use_pre_rope_ward = True
+            quant_bits = 0
+        elif version == _PSWA_VERSION:
+            header_size = struct.calcsize(_PSWA_HEADER_FMT)
+            if len(data) < header_size:
+                raise ValueError("Truncated PinnedSinkWardArchive payload")
+            (
+                _,
+                _,
+                dtype_code,
+                num_heads,
+                head_dim,
+                s_cap,
+                r_cap,
+                f_cap,
+                total_tokens_seen,
+                active_sink,
+                active_atoms,
+                active_frontier,
+                sharpness_threshold,
+                carrier_decay,
+                top1_mass_threshold,
+                rope_theta_val,
+                use_log_count_bias,
+                use_index_correction,
+                use_pre_rope_ward,
+                has_rope_theta,
+                quant_bits,
+            ) = struct.unpack(_PSWA_HEADER_FMT, data[:header_size])
+            rope_theta = float(rope_theta_val) if has_rope_theta else None
+            if quant_bits not in (0, 4, 8):
+                raise ValueError(f"Unsupported PinnedSinkWardArchive quant_bits: {quant_bits}")
+        else:
             raise ValueError(f"Unsupported PinnedSinkWardArchive version: {version}")
+
         if dtype_code not in _CODE_TO_DTYPE:
             raise ValueError(f"Unknown dtype code: {dtype_code}")
 
@@ -1391,8 +1531,17 @@ class PinnedSinkWardArchive:
             carrier_decay=carrier_decay,
             use_log_count_bias=bool(use_log_count_bias),
             use_index_correction=bool(use_index_correction),
+            top1_mass_threshold=top1_mass_threshold,
+            use_pre_rope_ward=bool(use_pre_rope_ward),
         )
-        archive = cls(num_heads=num_heads, head_dim=head_dim, config=cfg, dtype=dtype, device=device)
+        archive = cls(
+            num_heads=num_heads,
+            head_dim=head_dim,
+            config=cfg,
+            dtype=dtype,
+            device=device,
+            rope_theta=rope_theta,
+        )
         dev = torch.device(device)
         view = memoryview(data)
         off = header_size
@@ -1402,10 +1551,41 @@ class PinnedSinkWardArchive:
         t, off = _raw_bytes_to_tensor(view, off, (num_heads, s_cap, head_dim), dtype)
         archive.sink_v.copy_(t.to(device=dev))
 
-        t, off = _raw_bytes_to_tensor(view, off, (num_heads, r_cap, head_dim), dtype)
-        archive.atom_k.copy_(t.to(device=dev))
-        t, off = _raw_bytes_to_tensor(view, off, (num_heads, r_cap, head_dim), dtype)
-        archive.atom_v.copy_(t.to(device=dev))
+        if quant_bits in (4, 8) and (num_heads * r_cap * head_dim) > 0:
+            packed_dtype = torch.uint8 if quant_bits == 4 else torch.int8
+            orig_shape = (num_heads, r_cap, head_dim)
+
+            (qk_len,) = struct.unpack("<I", view[off : off + 4])
+            off += 4
+            qk_packed_bytes = bytes(view[off : off + qk_len])
+            off += qk_len
+            qk_packed = torch.frombuffer(bytearray(qk_packed_bytes), dtype=packed_dtype).contiguous().clone()
+            qk_scales, off = _raw_bytes_to_tensor(view, off, (num_heads, r_cap, 1), torch.float32)
+            qk_tensor = dequantize_tensor_kv(
+                QuantizedKVTensor(packed=qk_packed, scales=qk_scales, orig_shape=orig_shape, bits=quant_bits),
+                device=dev,
+                dtype=dtype,
+            )
+            archive.atom_k.copy_(qk_tensor)
+
+            (qv_len,) = struct.unpack("<I", view[off : off + 4])
+            off += 4
+            qv_packed_bytes = bytes(view[off : off + qv_len])
+            off += qv_len
+            qv_packed = torch.frombuffer(bytearray(qv_packed_bytes), dtype=packed_dtype).contiguous().clone()
+            qv_scales, off = _raw_bytes_to_tensor(view, off, (num_heads, r_cap, 1), torch.float32)
+            qv_tensor = dequantize_tensor_kv(
+                QuantizedKVTensor(packed=qv_packed, scales=qv_scales, orig_shape=orig_shape, bits=quant_bits),
+                device=dev,
+                dtype=dtype,
+            )
+            archive.atom_v.copy_(qv_tensor)
+        else:
+            t, off = _raw_bytes_to_tensor(view, off, (num_heads, r_cap, head_dim), dtype)
+            archive.atom_k.copy_(t.to(device=dev))
+            t, off = _raw_bytes_to_tensor(view, off, (num_heads, r_cap, head_dim), dtype)
+            archive.atom_v.copy_(t.to(device=dev))
+
         t, off = _raw_bytes_to_tensor(view, off, (num_heads, r_cap), torch.float32)
         archive.atom_counts.copy_(t.to(device=dev))
         t, off = _raw_bytes_to_tensor(view, off, (num_heads, r_cap), torch.float32)
@@ -1446,6 +1626,7 @@ class CrystallizedAttentionLayerState:
         config: Optional[CrystallizedConfig] = None,
         dtype: torch.dtype = torch.float32,
         device: Union[str, torch.device] = "cpu",
+        rope_theta: Optional[float] = None,
     ) -> None:
         if num_heads % num_kv_heads != 0:
             raise ValueError(f"num_heads ({num_heads}) must be divisible by num_kv_heads ({num_kv_heads})")
@@ -1457,6 +1638,7 @@ class CrystallizedAttentionLayerState:
         self.config = config or CrystallizedConfig()
         self.dtype = dtype
         self.device = torch.device(device)
+        self.rope_theta: Optional[float] = float(rope_theta) if rope_theta is not None else None
 
         self.sharp_kv_heads: List[int] = sorted(int(h) for h in sharp_kv_heads)
         self.diffuse_kv_heads: List[int] = sorted(int(h) for h in diffuse_kv_heads)
@@ -1480,6 +1662,7 @@ class CrystallizedAttentionLayerState:
                 config=self.config,
                 dtype=dtype,
                 device=self.device,
+                rope_theta=self.rope_theta,
             )
             if len(self.sharp_kv_heads) > 0
             else None
@@ -1506,12 +1689,32 @@ class CrystallizedAttentionLayerState:
         return 0
 
     @torch.no_grad()
-    def update(self, k_new: torch.Tensor, v_new: torch.Tensor) -> None:
-        """Stream new KV chunk `[H_kv, T, D]` or `[1, H_kv, T, D]` into sharp & diffuse states."""
+    def update(
+        self,
+        k_new: torch.Tensor,
+        v_new: torch.Tensor,
+        k_pre_rope: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Stream new KV chunk `[H_kv, T, D]` or `[1, H_kv, T, D]` into sharp & diffuse states.
+
+        When `k_pre_rope` is provided and `config.use_pre_rope_ward` is enabled with a
+        configured `rope_theta`, sharp heads receive pre-RoPE `k_pre_rope` while diffuse
+        carrier heads receive RoPE-rotated `k_new`.
+        """
         k_in, v_in = _normalize_kv_input(k_new, v_new, self.num_kv_heads, self.head_dim, self.head_dim)
         if self.ward_archive is not None:
-            idx = torch.tensor(self.sharp_kv_heads, dtype=torch.long, device=k_in.device)
-            self.ward_archive.update(k_in.index_select(0, idx), v_in.index_select(0, idx))
+            if (
+                k_pre_rope is not None
+                and self.config.use_pre_rope_ward
+                and self.ward_archive.rope_theta is not None
+            ):
+                k_ward_in, _ = _normalize_kv_input(
+                    k_pre_rope, v_new, self.num_kv_heads, self.head_dim, self.head_dim
+                )
+            else:
+                k_ward_in = k_in
+            idx = torch.tensor(self.sharp_kv_heads, dtype=torch.long, device=k_ward_in.device)
+            self.ward_archive.update(k_ward_in.index_select(0, idx), v_in.index_select(0, idx))
         if self.carrier is not None:
             idx = torch.tensor(self.diffuse_kv_heads, dtype=torch.long, device=k_in.device)
             self.carrier.update(k_in.index_select(0, idx), v_in.index_select(0, idx))
@@ -1555,6 +1758,7 @@ class CrystallizedAttentionLayerState:
         k_q: torch.Tensor,
         v_q: torch.Tensor,
         query_pos: Optional[Union[int, torch.Tensor]] = None,
+        k_q_pre_rope: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Attend queries causally over `[past_layer_state | current_query_kv]` WITHOUT mutating state."""
         squeeze_batch = False
@@ -1589,11 +1793,23 @@ class CrystallizedAttentionLayerState:
 
         out = torch.empty_like(q_4d)
         if self.ward_archive is not None:
+            if (
+                k_q_pre_rope is not None
+                and self.config.use_pre_rope_ward
+                and self.ward_archive.rope_theta is not None
+            ):
+                k_ward_4d = k_q_pre_rope.unsqueeze(0) if k_q_pre_rope.ndim == 3 else k_q_pre_rope
+                if k_ward_4d.shape != k_4d.shape:
+                    raise ValueError(
+                        f"Expected k_q_pre_rope shape {tuple(k_4d.shape)}, got {tuple(k_ward_4d.shape)}"
+                    )
+            else:
+                k_ward_4d = k_4d
             s_q_idx = torch.tensor(self.sharp_q_heads, dtype=torch.long, device=q_4d.device)
-            s_kv_idx = torch.tensor(self.sharp_kv_heads, dtype=torch.long, device=k_4d.device)
+            s_kv_idx = torch.tensor(self.sharp_kv_heads, dtype=torch.long, device=k_ward_4d.device)
             s_out = self.ward_archive.attend_with_query_kv(
                 q_4d.index_select(1, s_q_idx),
-                k_4d.index_select(1, s_kv_idx),
+                k_ward_4d.index_select(1, s_kv_idx),
                 v_4d.index_select(1, s_kv_idx),
                 query_pos=query_pos,
             )
@@ -1631,6 +1847,7 @@ class CrystallizedAttentionLayerState:
             use_log_count_bias=self.config.use_log_count_bias,
             use_index_correction=self.config.use_index_correction,
             top1_mass_threshold=self.config.top1_mass_threshold,
+            use_pre_rope_ward=self.config.use_pre_rope_ward,
         )
         copy = CrystallizedAttentionLayerState(
             layer_idx=self.layer_idx,
@@ -1642,18 +1859,25 @@ class CrystallizedAttentionLayerState:
             config=cfg,
             dtype=self.dtype,
             device=self.device,
+            rope_theta=self.rope_theta,
         )
         copy.ward_archive = self.ward_archive.clone() if self.ward_archive is not None else None
         copy.carrier = self.carrier.clone() if self.carrier is not None else None
         return copy
 
-    def to_bytes(self) -> bytes:
+    def to_bytes(self, quantize_atoms_bits: Optional[int] = None) -> bytes:
         """Serialize layer state to a compact, pickle-free binary payload."""
         if self.dtype not in _DTYPE_TO_CODE:
             raise ValueError(f"Unsupported dtype for serialization: {self.dtype}")
         dtype_code = _DTYPE_TO_CODE[self.dtype]
-        ward_bytes = self.ward_archive.to_bytes() if self.ward_archive is not None else b""
+        ward_bytes = (
+            self.ward_archive.to_bytes(quantize_atoms_bits=quantize_atoms_bits)
+            if self.ward_archive is not None
+            else b""
+        )
         carrier_bytes = self.carrier.to_bytes() if self.carrier is not None else b""
+        has_rope_theta = 1 if self.rope_theta is not None else 0
+        rope_theta_val = float(self.rope_theta) if self.rope_theta is not None else 0.0
         header = struct.pack(
             _CALS_HEADER_FMT,
             _CALS_MAGIC,
@@ -1673,8 +1897,11 @@ class CrystallizedAttentionLayerState:
             float(self.config.sharpness_threshold),
             float(self.config.carrier_decay),
             float(self.config.top1_mass_threshold),
+            rope_theta_val,
             1 if self.config.use_log_count_bias else 0,
             1 if self.config.use_index_correction else 0,
+            1 if self.config.use_pre_rope_ward else 0,
+            has_rope_theta,
         )
         parts = [header]
         if self.sharp_kv_heads:
@@ -1693,36 +1920,71 @@ class CrystallizedAttentionLayerState:
         data: bytes,
         device: Union[str, torch.device] = "cpu",
     ) -> "CrystallizedAttentionLayerState":
-        """Deserialize layer state from bytes produced by `to_bytes()`."""
-        header_size = struct.calcsize(_CALS_HEADER_FMT)
-        if len(data) < header_size:
+        """Deserialize layer state from bytes produced by `to_bytes()` (v1 and v2)."""
+        if len(data) < 6:
             raise ValueError("Truncated CrystallizedAttentionLayerState payload")
-        (
-            magic,
-            version,
-            dtype_code,
-            layer_idx,
-            num_heads,
-            num_kv_heads,
-            head_dim,
-            n_sharp_kv,
-            n_diffuse_kv,
-            ward_len,
-            carrier_len,
-            s_cap,
-            r_cap,
-            f_cap,
-            sharpness_threshold,
-            carrier_decay,
-            top1_mass_threshold,
-            use_log_count_bias,
-            use_index_correction,
-        ) = struct.unpack(_CALS_HEADER_FMT, data[:header_size])
-
+        magic, version = struct.unpack("<4sB", data[:5])
         if magic != _CALS_MAGIC:
             raise ValueError(f"Invalid CrystallizedAttentionLayerState magic: {magic!r}")
-        if version != _CALS_VERSION:
+        if version == 1:
+            header_size = struct.calcsize(_CALS_HEADER_V1_FMT)
+            if len(data) < header_size:
+                raise ValueError("Truncated CrystallizedAttentionLayerState payload")
+            (
+                _,
+                _,
+                dtype_code,
+                layer_idx,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                n_sharp_kv,
+                n_diffuse_kv,
+                ward_len,
+                carrier_len,
+                s_cap,
+                r_cap,
+                f_cap,
+                sharpness_threshold,
+                carrier_decay,
+                top1_mass_threshold,
+                use_log_count_bias,
+                use_index_correction,
+            ) = struct.unpack(_CALS_HEADER_V1_FMT, data[:header_size])
+            rope_theta: Optional[float] = None
+            use_pre_rope_ward = True
+        elif version == _CALS_VERSION:
+            header_size = struct.calcsize(_CALS_HEADER_FMT)
+            if len(data) < header_size:
+                raise ValueError("Truncated CrystallizedAttentionLayerState payload")
+            (
+                _,
+                _,
+                dtype_code,
+                layer_idx,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                n_sharp_kv,
+                n_diffuse_kv,
+                ward_len,
+                carrier_len,
+                s_cap,
+                r_cap,
+                f_cap,
+                sharpness_threshold,
+                carrier_decay,
+                top1_mass_threshold,
+                rope_theta_val,
+                use_log_count_bias,
+                use_index_correction,
+                use_pre_rope_ward,
+                has_rope_theta,
+            ) = struct.unpack(_CALS_HEADER_FMT, data[:header_size])
+            rope_theta = float(rope_theta_val) if has_rope_theta else None
+        else:
             raise ValueError(f"Unsupported CrystallizedAttentionLayerState version: {version}")
+
         if dtype_code not in _CODE_TO_DTYPE:
             raise ValueError(f"Unknown dtype code: {dtype_code}")
 
@@ -1736,6 +1998,7 @@ class CrystallizedAttentionLayerState:
             use_log_count_bias=bool(use_log_count_bias),
             use_index_correction=bool(use_index_correction),
             top1_mass_threshold=top1_mass_threshold,
+            use_pre_rope_ward=bool(use_pre_rope_ward),
         )
         view = memoryview(data)
         off = header_size
@@ -1762,6 +2025,7 @@ class CrystallizedAttentionLayerState:
             config=cfg,
             dtype=dtype,
             device=device,
+            rope_theta=rope_theta,
         )
         if ward_len > 0:
             layer.ward_archive = PinnedSinkWardArchive.from_bytes(
@@ -1783,12 +2047,17 @@ class CrystallizedAttentionLayerState:
 
 
 _CALS_MAGIC = b"CALS"
-_CALS_VERSION = 1
-_CALS_HEADER_FMT = "<4sBBIIIIIIIIIIIdddBB"
+_CALS_VERSION = 2
+_CALS_HEADER_V1_FMT = "<4sBBIIIIIIIIIIIdddBB"
+_CALS_HEADER_FMT = "<4sBBIIIIIIIIIIIddddBBBB"
 
 _CMST_MAGIC = b"CMST"
-_CMST_VERSION = 1
-_CMST_HEADER_FMT = "<4sBQIIIIIdddBB"
+_CMST_VERSION = 2
+_CMST_HEADER_V1_FMT = "<4sBQIIIIIdddBB"
+_CMST_HEADER_FMT = "<4sBQQIIIIIdddBBB"
+
+_CMSA_MAGIC = b"CMSA"
+_CMSA_HEADER_FMT = "<4s32s32sI"
 
 
 @dataclass
@@ -1801,6 +2070,7 @@ class CrystallizedModelState:
     head_reports: Dict[int, HeadSharpnessReport] = field(default_factory=dict)
     total_tokens_seen: int = 0
     last_logits: Optional[torch.Tensor] = None
+    noise_tokens_skipped: int = 0
 
     def full_attention_bytes(self) -> int:
         return sum(layer.exact_bytes() for layer in self.full_attn_layers.values())
@@ -1827,6 +2097,7 @@ class CrystallizedModelState:
             use_log_count_bias=self.config.use_log_count_bias,
             use_index_correction=self.config.use_index_correction,
             top1_mass_threshold=self.config.top1_mass_threshold,
+            use_pre_rope_ward=self.config.use_pre_rope_ward,
         )
         full_copy = {idx: layer.clone() for idx, layer in self.full_attn_layers.items()}
         linear_copy = {
@@ -1852,19 +2123,30 @@ class CrystallizedModelState:
             head_reports=reports_copy,
             total_tokens_seen=int(self.total_tokens_seen),
             last_logits=last_logits_copy,
+            noise_tokens_skipped=int(self.noise_tokens_skipped),
         )
 
-    def to_bytes(self) -> bytes:
+    def to_bytes(
+        self,
+        quantize_atoms_bits: Optional[int] = None,
+        repo_id: Optional[str] = None,
+        hmac_key: Optional[bytes] = None,
+    ) -> bytes:
         """Serialize full model state to a compact, pickle-free binary payload.
 
-        Serializes `config`, `total_tokens_seen`, all `full_attn_layers`, and all
-        `linear_attn_states` (`head_reports` and `last_logits` are ephemeral/optional).
+        Serializes `config`, `total_tokens_seen`, `noise_tokens_skipped`, all
+        `full_attn_layers` (with optional INT4/INT8 cold Ward atom quantization),
+        and all `linear_attn_states`.
+
+        When `hmac_key` is provided, wraps the `CMST` payload in a signed `CMSA`
+        envelope bound to `repo_id` via HMAC-SHA256.
         """
         header = struct.pack(
             _CMST_HEADER_FMT,
             _CMST_MAGIC,
             _CMST_VERSION,
             int(self.total_tokens_seen),
+            int(self.noise_tokens_skipped),
             len(self.full_attn_layers),
             len(self.linear_attn_states),
             self.config.pin_sink_tokens,
@@ -1875,11 +2157,12 @@ class CrystallizedModelState:
             float(self.config.top1_mass_threshold),
             1 if self.config.use_log_count_bias else 0,
             1 if self.config.use_index_correction else 0,
+            1 if self.config.use_pre_rope_ward else 0,
         )
         parts: List[bytes] = [header]
 
         for idx in sorted(self.full_attn_layers.keys()):
-            layer_bytes = self.full_attn_layers[idx].to_bytes()
+            layer_bytes = self.full_attn_layers[idx].to_bytes(quantize_atoms_bits=quantize_atoms_bits)
             parts.append(struct.pack("<II", int(idx), len(layer_bytes)))
             parts.append(layer_bytes)
 
@@ -1899,37 +2182,101 @@ class CrystallizedModelState:
                 if raw:
                     parts.append(raw)
 
-        return b"".join(parts)
+        payload = b"".join(parts)
+        if hmac_key is not None:
+            if not isinstance(hmac_key, (bytes, bytearray)) or len(hmac_key) == 0:
+                raise ValueError("hmac_key must be non-empty bytes")
+            repo_id_hash = hashlib.sha256((repo_id or "").encode("utf-8")).digest()
+            auth_msg = _CMSA_MAGIC + repo_id_hash + struct.pack("<I", len(payload)) + payload
+            tag = hmac.new(bytes(hmac_key), auth_msg, hashlib.sha256).digest()
+            envelope_header = struct.pack(_CMSA_HEADER_FMT, _CMSA_MAGIC, repo_id_hash, tag, len(payload))
+            return envelope_header + payload
+        return payload
 
     @classmethod
     def from_bytes(
         cls,
         data: bytes,
         device: Union[str, torch.device] = "cpu",
+        expected_repo_id: Optional[str] = None,
+        hmac_key: Optional[bytes] = None,
     ) -> "CrystallizedModelState":
-        """Deserialize full model state from bytes produced by `to_bytes()`."""
-        header_size = struct.calcsize(_CMST_HEADER_FMT)
-        if len(data) < header_size:
+        """Deserialize full model state from bytes produced by `to_bytes()` (unsigned `CMST` or signed `CMSA`)."""
+        if len(data) < 5:
             raise ValueError("Truncated CrystallizedModelState payload")
-        (
-            magic,
-            version,
-            total_tokens_seen,
-            n_full_layers,
-            n_linear_layers,
-            s_cap,
-            r_cap,
-            f_cap,
-            sharpness_threshold,
-            carrier_decay,
-            top1_mass_threshold,
-            use_log_count_bias,
-            use_index_correction,
-        ) = struct.unpack(_CMST_HEADER_FMT, data[:header_size])
 
+        if data[:4] == _CMSA_MAGIC:
+            if hmac_key is None or not isinstance(hmac_key, (bytes, bytearray)) or len(hmac_key) == 0:
+                raise ValueError("Signed CMSA CrystallizedModelState payload requires non-empty hmac_key")
+            env_size = struct.calcsize(_CMSA_HEADER_FMT)
+            if len(data) < env_size:
+                raise ValueError("Truncated CMSA envelope")
+            _, repo_id_hash, tag, payload_len = struct.unpack(_CMSA_HEADER_FMT, data[:env_size])
+            if len(data) != env_size + payload_len:
+                raise ValueError(
+                    f"CMSA payload length mismatch: header={payload_len}, actual={len(data) - env_size}"
+                )
+            payload = data[env_size : env_size + payload_len]
+            auth_msg = _CMSA_MAGIC + repo_id_hash + struct.pack("<I", payload_len) + payload
+            expected_tag = hmac.new(bytes(hmac_key), auth_msg, hashlib.sha256).digest()
+            if not hmac.compare_digest(tag, expected_tag):
+                raise ValueError("Invalid HMAC-SHA256 signature on CrystallizedModelState payload")
+            if expected_repo_id is not None:
+                expected_hash = hashlib.sha256(expected_repo_id.encode("utf-8")).digest()
+                if not hmac.compare_digest(repo_id_hash, expected_hash):
+                    raise ValueError(
+                        f"Repository ID mismatch on CrystallizedModelState payload (expected {expected_repo_id!r})"
+                    )
+            data = payload
+
+        if len(data) < 5:
+            raise ValueError("Truncated CrystallizedModelState payload")
+        magic, version = struct.unpack("<4sB", data[:5])
         if magic != _CMST_MAGIC:
             raise ValueError(f"Invalid CrystallizedModelState magic: {magic!r}")
-        if version != _CMST_VERSION:
+        if version == 1:
+            header_size = struct.calcsize(_CMST_HEADER_V1_FMT)
+            if len(data) < header_size:
+                raise ValueError("Truncated CrystallizedModelState payload")
+            (
+                _,
+                _,
+                total_tokens_seen,
+                n_full_layers,
+                n_linear_layers,
+                s_cap,
+                r_cap,
+                f_cap,
+                sharpness_threshold,
+                carrier_decay,
+                top1_mass_threshold,
+                use_log_count_bias,
+                use_index_correction,
+            ) = struct.unpack(_CMST_HEADER_V1_FMT, data[:header_size])
+            noise_tokens_skipped = 0
+            use_pre_rope_ward = True
+        elif version == _CMST_VERSION:
+            header_size = struct.calcsize(_CMST_HEADER_FMT)
+            if len(data) < header_size:
+                raise ValueError("Truncated CrystallizedModelState payload")
+            (
+                _,
+                _,
+                total_tokens_seen,
+                noise_tokens_skipped,
+                n_full_layers,
+                n_linear_layers,
+                s_cap,
+                r_cap,
+                f_cap,
+                sharpness_threshold,
+                carrier_decay,
+                top1_mass_threshold,
+                use_log_count_bias,
+                use_index_correction,
+                use_pre_rope_ward,
+            ) = struct.unpack(_CMST_HEADER_FMT, data[:header_size])
+        else:
             raise ValueError(f"Unsupported CrystallizedModelState version: {version}")
 
         cfg = CrystallizedConfig(
@@ -1941,6 +2288,7 @@ class CrystallizedModelState:
             use_log_count_bias=bool(use_log_count_bias),
             use_index_correction=bool(use_index_correction),
             top1_mass_threshold=top1_mass_threshold,
+            use_pre_rope_ward=bool(use_pre_rope_ward),
         )
         dev = torch.device(device)
         view = memoryview(data)
@@ -1989,6 +2337,7 @@ class CrystallizedModelState:
             head_reports={},
             total_tokens_seen=int(total_tokens_seen),
             last_logits=None,
+            noise_tokens_skipped=int(noise_tokens_skipped),
         )
 
 
@@ -2103,12 +2452,24 @@ def _normalize_token_ids(token_ids: torch.Tensor, fn_name: str) -> torch.Tensor:
     raise ValueError(f"Expected 1D [L] or 2D [1, L] token_ids, got {tuple(token_ids.shape)}")
 
 
+def _normalize_query_ids(query_ids: torch.Tensor) -> torch.Tensor:
+    """Normalize 1D [Q] or 2D [B, Q] (B >= 1) query token IDs to 2D [B, Q]."""
+    if query_ids.ndim == 1:
+        return query_ids.unsqueeze(0)
+    if query_ids.ndim == 2:
+        if query_ids.shape[0] < 1:
+            raise ValueError(f"crystallize_model_query requires batch size >= 1, got {tuple(query_ids.shape)}")
+        return query_ids
+    raise ValueError(f"Expected 1D [Q] or 2D [B, Q] query_ids, got {tuple(query_ids.shape)}")
+
+
 @torch.no_grad()
 def _stream_tokens_into_state(
     model: nn.Module,
     state: CrystallizedModelState,
     ids: torch.Tensor,
     chunk_size: int = 128,
+    noise_mask: Optional[torch.Tensor] = None,
 ) -> CrystallizedModelState:
     """Stream `ids` `[1, L_new]` into `state` in-place starting at `state.total_tokens_seen`."""
     backbone = _resolve_backbone(model)
@@ -2126,18 +2487,43 @@ def _stream_tokens_into_state(
     if new_len == 0:
         return state
 
+    noise_mask_1d: Optional[torch.Tensor] = None
+    if noise_mask is not None:
+        nm = noise_mask.to(device=model_device, dtype=torch.bool)
+        if nm.ndim == 2 and nm.shape[0] == 1:
+            nm = nm.squeeze(0)
+        if nm.ndim != 1 or int(nm.shape[0]) != new_len:
+            raise ValueError(
+                f"noise_mask must have shape [{new_len}] or [1, {new_len}], got {tuple(noise_mask.shape)}"
+            )
+        noise_mask_1d = nm
+
     cfg = state.config
     step = max(1, int(chunk_size))
     if cfg.frontier_tokens > 0:
         step = min(step, cfg.frontier_tokens)
 
-    base_offset = int(state.total_tokens_seen)
+    ingested_tokens = int(state.total_tokens_seen)
     last_token_logits: Optional[torch.Tensor] = state.last_logits
 
     for rel_offset in range(0, new_len, step):
-        pos_offset = base_offset + rel_offset
         chunk = ids[:, rel_offset : rel_offset + step]
         c_len = int(chunk.shape[1])
+
+        c_noise: Optional[torch.Tensor] = None
+        if noise_mask_1d is not None:
+            c_noise = noise_mask_1d[rel_offset : rel_offset + c_len]
+            if bool(c_noise.all().item()):
+                # Pure noise chunk: fast-skip updating full_attn_layers and linear_attn_states
+                state.noise_tokens_skipped += c_len
+                continue
+
+        pos_offset = ingested_tokens
+        has_partial_noise = c_noise is not None and bool(c_noise.any().item())
+        keep_mask: Optional[torch.Tensor] = (~c_noise) if has_partial_noise and c_noise is not None else None
+        keep_count = int(keep_mask.sum().item()) if keep_mask is not None else c_len
+        skip_count = c_len - keep_count
+
         x = backbone.embed_tokens(chunk)  # [1, C, D]
         q_pos = torch.arange(pos_offset, pos_offset + c_len, device=model_device, dtype=torch.float32)
 
@@ -2148,21 +2534,21 @@ def _stream_tokens_into_state(
                 n_heads, n_kv_heads, head_dim, rope_theta = _resolve_attn_meta(model, attn)
                 bsz, seq_len, _ = h.shape
                 q = attn.q_proj(h).view(bsz, seq_len, n_heads, head_dim).transpose(1, 2)
-                k = attn.k_proj(h).view(bsz, seq_len, n_kv_heads, head_dim).transpose(1, 2)
+                k_raw = attn.k_proj(h).view(bsz, seq_len, n_kv_heads, head_dim).transpose(1, 2)
                 v = attn.v_proj(h).view(bsz, seq_len, n_kv_heads, head_dim).transpose(1, 2)
 
                 if getattr(attn, "q_norm", None) is not None:
                     q = attn.q_norm(q)
                 if getattr(attn, "k_norm", None) is not None:
-                    k = attn.k_norm(k)
+                    k_raw = attn.k_norm(k_raw)
 
                 q = _apply_rope(q, pos_offset, rope_theta)
-                k = _apply_rope(k, pos_offset, rope_theta)
+                k_rope = _apply_rope(k_raw, pos_offset, rope_theta)
 
                 if idx not in state.full_attn_layers:
                     report = classify_head_sharpness(
                         q,
-                        k,
+                        k_rope,
                         sharpness_threshold=cfg.sharpness_threshold,
                         top1_mass_threshold=cfg.top1_mass_threshold,
                     )
@@ -2180,10 +2566,22 @@ def _stream_tokens_into_state(
                         config=cfg,
                         dtype=model_dtype,
                         device=model_device,
+                        rope_theta=rope_theta if cfg.use_pre_rope_ward else None,
                     )
 
                 layer_state = state.full_attn_layers[idx]
-                layer_state.update(k, v)
+                if keep_mask is not None:
+                    layer_state.update(
+                        k_rope[:, :, keep_mask, :],
+                        v[:, :, keep_mask, :],
+                        k_pre_rope=k_raw[:, :, keep_mask, :] if cfg.use_pre_rope_ward else None,
+                    )
+                else:
+                    layer_state.update(
+                        k_rope,
+                        v,
+                        k_pre_rope=k_raw if cfg.use_pre_rope_ward else None,
+                    )
                 attn_heads = layer_state.attend(q, query_pos=q_pos)
                 attn_flat = attn_heads.transpose(1, 2).contiguous().view(bsz, seq_len, n_heads * head_dim)
                 attn_out = attn.o_proj(attn_flat)
@@ -2207,8 +2605,10 @@ def _stream_tokens_into_state(
         # Keep only the final token's logits so state stays strictly O(1)
         last_h = norm_mod(x[:, -1:, :])
         last_token_logits = lm_head(last_h).detach()
+        ingested_tokens += keep_count
+        state.noise_tokens_skipped += skip_count
 
-    state.total_tokens_seen = base_offset + new_len
+    state.total_tokens_seen = ingested_tokens
     state.last_logits = last_token_logits
     return state
 
@@ -2219,6 +2619,7 @@ def crystallize_model_prefill(
     token_ids: torch.Tensor,
     config: Optional[CrystallizedConfig] = None,
     chunk_size: int = 128,
+    noise_mask: Optional[torch.Tensor] = None,
 ) -> CrystallizedModelState:
     """Stream `token_ids` through a hybrid or HuggingFace CausalLM model with zero gradients
     and strictly O(1) constant memory regardless of sequence length `L`.
@@ -2228,11 +2629,13 @@ def crystallize_model_prefill(
     - Full-attention (`GQAAttention` / HF `self_attn`) layers classify heads on the first chunk
       via `classify_head_sharpness` and maintain `CrystallizedAttentionLayerState`
       (`PinnedSinkWardArchive` for sharp heads, `FixedStateCarrier` for diffuse heads).
+    - Optional `noise_mask` (`[L]` bool) skips updating states on sustained noise chunks
+      and filters noise tokens from mixed chunks while tracking `noise_tokens_skipped`.
     """
     cfg = config or CrystallizedConfig()
     ids = _normalize_token_ids(token_ids, "crystallize_model_prefill")
     state = CrystallizedModelState(config=cfg)
-    return _stream_tokens_into_state(model, state, ids, chunk_size=chunk_size)
+    return _stream_tokens_into_state(model, state, ids, chunk_size=chunk_size, noise_mask=noise_mask)
 
 
 @torch.no_grad()
@@ -2241,15 +2644,16 @@ def crystallize_model_append(
     state: CrystallizedModelState,
     new_token_ids: torch.Tensor,
     chunk_size: int = 128,
+    noise_mask: Optional[torch.Tensor] = None,
 ) -> CrystallizedModelState:
     """Incrementally stream `new_token_ids` onto a cloned copy of `state` starting at `state.total_tokens_seen`.
 
     The input `state` is never mutated; a new `CrystallizedModelState` is returned with updated
-    `full_attn_layers`, `linear_attn_states`, `total_tokens_seen`, and `last_logits`.
+    `full_attn_layers`, `linear_attn_states`, `total_tokens_seen`, `noise_tokens_skipped`, and `last_logits`.
     """
     ids = _normalize_token_ids(new_token_ids, "crystallize_model_append")
     new_state = state.clone()
-    return _stream_tokens_into_state(model, new_state, ids, chunk_size=chunk_size)
+    return _stream_tokens_into_state(model, new_state, ids, chunk_size=chunk_size, noise_mask=noise_mask)
 
 
 @torch.no_grad()
@@ -2258,16 +2662,16 @@ def crystallize_model_query(
     state: CrystallizedModelState,
     query_ids: torch.Tensor,
 ) -> torch.Tensor:
-    """Run a non-mutating forward pass over `query_ids` against a crystallized `state`.
+    """Run a non-mutating forward pass over `query_ids` (`[Q]` or `[B, Q]`, `B >= 1`) against `state`.
 
     Starts at `pos_offset = state.total_tokens_seen`, uses `layer_state.attend_with_query_kv(...)`
-    on full-attention layers, and passes `past_kv=state.linear_attn_states.get(idx)` without
-    overwriting `state.linear_attn_states[idx]` on linear-attention layers.
+    on full-attention layers, and passes `past_kv=state.linear_attn_states.get(idx)` (expanded
+    to batch size `B` when `B > 1`) without overwriting `state.linear_attn_states[idx]`.
 
     Returns:
-        logits tensor of shape `[1, Q, V]`.
+        logits tensor of shape `[B, Q, V]`.
     """
-    ids = _normalize_token_ids(query_ids, "crystallize_model_query")
+    ids = _normalize_query_ids(query_ids)
     backbone = _resolve_backbone(model)
     norm_mod = getattr(backbone, "norm", getattr(model, "norm", None))
     lm_head = getattr(model, "lm_head", getattr(backbone, "lm_head", None))
@@ -2279,8 +2683,8 @@ def crystallize_model_query(
     ids = ids.to(device=model_device)
 
     pos_offset = int(state.total_tokens_seen)
-    q_len = int(ids.shape[1])
-    x = backbone.embed_tokens(ids)  # [1, Q, D]
+    bsz, q_len = int(ids.shape[0]), int(ids.shape[1])
+    x = backbone.embed_tokens(ids)  # [B, Q, D]
     q_pos = torch.arange(pos_offset, pos_offset + q_len, device=model_device, dtype=torch.float32)
 
     for idx, layer in enumerate(backbone.layers):
@@ -2290,21 +2694,29 @@ def crystallize_model_query(
             layer_state = state.full_attn_layers.get(idx)
             if layer_state is not None:
                 n_heads, n_kv_heads, head_dim, rope_theta = _resolve_attn_meta(model, attn)
-                bsz, seq_len, _ = h.shape
-                q = attn.q_proj(h).view(bsz, seq_len, n_heads, head_dim).transpose(1, 2)
-                k = attn.k_proj(h).view(bsz, seq_len, n_kv_heads, head_dim).transpose(1, 2)
-                v = attn.v_proj(h).view(bsz, seq_len, n_kv_heads, head_dim).transpose(1, 2)
+                q = attn.q_proj(h).view(bsz, q_len, n_heads, head_dim).transpose(1, 2)
+                k_raw = attn.k_proj(h).view(bsz, q_len, n_kv_heads, head_dim).transpose(1, 2)
+                v = attn.v_proj(h).view(bsz, q_len, n_kv_heads, head_dim).transpose(1, 2)
 
                 if getattr(attn, "q_norm", None) is not None:
                     q = attn.q_norm(q)
                 if getattr(attn, "k_norm", None) is not None:
-                    k = attn.k_norm(k)
+                    k_raw = attn.k_norm(k_raw)
 
                 q = _apply_rope(q, pos_offset, rope_theta)
-                k = _apply_rope(k, pos_offset, rope_theta)
+                k_rope = _apply_rope(k_raw, pos_offset, rope_theta)
+                use_pre_rope = bool(
+                    layer_state.config.use_pre_rope_ward and layer_state.rope_theta is not None
+                )
 
-                attn_heads = layer_state.attend_with_query_kv(q, k, v, query_pos=q_pos)
-                attn_flat = attn_heads.transpose(1, 2).contiguous().view(bsz, seq_len, n_heads * head_dim)
+                attn_heads = layer_state.attend_with_query_kv(
+                    q,
+                    k_rope,
+                    v,
+                    query_pos=q_pos,
+                    k_q_pre_rope=k_raw if use_pre_rope else None,
+                )
+                attn_flat = attn_heads.transpose(1, 2).contiguous().view(bsz, q_len, n_heads * head_dim)
                 attn_out = attn.o_proj(attn_flat)
             else:
                 try:
@@ -2314,9 +2726,15 @@ def crystallize_model_query(
                 attn_out = attn_res[0] if isinstance(attn_res, tuple) else attn_res
         else:
             linear_attn = layer.linear_attn
+            past_state = state.linear_attn_states.get(idx)
+            if past_state is not None and bsz > 1:
+                past_state = tuple(
+                    s.expand(bsz, *s.shape[1:]) if s.ndim >= 1 and s.shape[0] == 1 else s
+                    for s in past_state
+                )  # type: ignore[assignment]
             attn_out, _ = linear_attn(
                 h,
-                past_kv=state.linear_attn_states.get(idx),
+                past_kv=past_state,
                 pos_offset=pos_offset,
             )
 

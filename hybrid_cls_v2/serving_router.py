@@ -32,12 +32,12 @@ class ServingRouterConfig:
     min_cls_tokens: int = 8192
     min_reuse_queries: int = 2
     max_cached_sessions: int = 64
-    force_mode: str = "auto"  # "auto" | "cls_v2" | "crystallized" | "standard_kv"
+    force_mode: str = "auto"  # "auto" | "cls_v2" | "crystallized" | "hybrid_crystallized" | "standard_kv"
 
     def __post_init__(self) -> None:
-        if self.force_mode not in ("auto", "cls_v2", "crystallized", "standard_kv"):
+        if self.force_mode not in ("auto", "cls_v2", "crystallized", "hybrid_crystallized", "standard_kv"):
             raise ValueError(
-                "force_mode must be 'auto', 'cls_v2', 'crystallized', or 'standard_kv', "
+                "force_mode must be 'auto', 'cls_v2', 'crystallized', 'hybrid_crystallized', or 'standard_kv', "
                 f"got {self.force_mode!r}"
             )
         if self.min_cls_tokens < 1:
@@ -52,7 +52,7 @@ class ServingRouterConfig:
 class ServingRouteDecision:
     """Explicit routing decision with human-readable reason."""
 
-    backend: str  # "cls_v2" | "crystallized" | "standard_kv"
+    backend: str  # "cls_v2" | "crystallized" | "hybrid_crystallized" | "standard_kv"
     reason: str
     cache_hit: bool
     context_tokens: int
@@ -64,7 +64,7 @@ class RoutedQueryOutput:
     """Unified output from `HybridServingRouter.query_context()`."""
 
     logits: torch.Tensor
-    backend_used: str  # "cls_v2" | "crystallized" | "standard_kv"
+    backend_used: str  # "cls_v2" | "crystallized" | "hybrid_crystallized" | "standard_kv"
     route: ServingRouteDecision
     escalated_from_spill: bool
     cls_result: Optional[CLSV2QueryResult] = None
@@ -109,7 +109,7 @@ class HybridServingRouter:
         expected_queries: int = 1,
         session_key: Optional[str] = None,
     ) -> ServingRouteDecision:
-        """Pure O(1) routing decision between `"cls_v2"`, `"crystallized"`, and `"standard_kv"`."""
+        """Pure O(1) routing decision between `"cls_v2"`, `"crystallized"`, `"hybrid_crystallized"`, and `"standard_kv"`."""
         cls_cache_hit = bool(session_key and session_key in self._sessions)
         cryst_cache_hit = bool(session_key and session_key in self._crystallized_sessions)
         cache_hit = cls_cache_hit or cryst_cache_hit
@@ -136,6 +136,47 @@ class HybridServingRouter:
                 backend="crystallized",
                 reason="forced_crystallized",
                 cache_hit=cryst_cache_hit,
+                context_tokens=int(context_tokens),
+                expected_queries=int(expected_queries),
+            )
+        if mode == "hybrid_crystallized":
+            return ServingRouteDecision(
+                backend="hybrid_crystallized",
+                reason="forced_hybrid_crystallized",
+                cache_hit=cryst_cache_hit,
+                context_tokens=int(context_tokens),
+                expected_queries=int(expected_queries),
+            )
+
+        if self.cls_config.attention_mode == "hybrid_crystallized":
+            if cache_hit:
+                return ServingRouteDecision(
+                    backend="hybrid_crystallized",
+                    reason="warm_hybrid_crystallized_cache_hit",
+                    cache_hit=True,
+                    context_tokens=int(context_tokens),
+                    expected_queries=int(expected_queries),
+                )
+            if int(context_tokens) >= self.router_config.min_cls_tokens:
+                return ServingRouteDecision(
+                    backend="hybrid_crystallized",
+                    reason="long_context_hybrid_crystallized",
+                    cache_hit=False,
+                    context_tokens=int(context_tokens),
+                    expected_queries=int(expected_queries),
+                )
+            if int(expected_queries) >= self.router_config.min_reuse_queries:
+                return ServingRouteDecision(
+                    backend="hybrid_crystallized",
+                    reason="multi_query_hybrid_crystallized",
+                    cache_hit=False,
+                    context_tokens=int(context_tokens),
+                    expected_queries=int(expected_queries),
+                )
+            return ServingRouteDecision(
+                backend="standard_kv",
+                reason="short_single_shot_zero_ttt_overhead",
+                cache_hit=False,
                 context_tokens=int(context_tokens),
                 expected_queries=int(expected_queries),
             )
@@ -257,6 +298,8 @@ class HybridServingRouter:
         model: nn.Module,
         session_key: str,
         context_ids: torch.Tensor,
+        use_noise_gate: Optional[bool] = None,
+        source_text: Optional[str] = None,
     ) -> Any:
         """Retrieve a warm CrystallizedModelState or prefill once."""
         existing = self._crystallized_sessions.get(session_key)
@@ -264,7 +307,12 @@ class HybridServingRouter:
             self._crystallized_sessions.move_to_end(session_key)
             return existing
 
-        state = self.engine.prefill_crystallized(model=model, token_ids=context_ids)
+        state = self.engine.prefill_crystallized(
+            model=model,
+            token_ids=context_ids,
+            use_noise_gate=use_noise_gate,
+            source_text=source_text,
+        )
         self._put_crystallized_session(session_key, state)
         return state
 
@@ -362,17 +410,22 @@ class HybridServingRouter:
                 cls_result=None,
             )
 
-        if route.backend == "crystallized":
+        if route.backend in ("crystallized", "hybrid_crystallized"):
+            use_noise_gate = route.backend == "hybrid_crystallized"
             if session_key:
                 state = self.get_or_create_crystallized_session(
                     model=model,
                     session_key=session_key,
                     context_ids=context_ids,
+                    use_noise_gate=use_noise_gate,
+                    source_text=source_text,
                 )
             else:
                 state = self.engine.prefill_crystallized(
                     model=model,
                     token_ids=context_ids,
+                    use_noise_gate=use_noise_gate,
+                    source_text=source_text,
                 )
             logits, _ = self.engine.query_crystallized(
                 model=model,
@@ -381,7 +434,7 @@ class HybridServingRouter:
             )
             return RoutedQueryOutput(
                 logits=logits,
-                backend_used="crystallized",
+                backend_used=route.backend,
                 route=route,
                 escalated_from_spill=False,
                 cls_result=None,

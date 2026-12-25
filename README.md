@@ -29,7 +29,15 @@ Both modes are benchmarked side-by-side below on live `48 GB L40S` silicon (pure
 
 ---
 
-## What's New in `v1.3.0`: Crystallized Attention, Systems Hardening & Issue #1 Ablations
+## What's New in `v1.4.0`: Pre-RoPE Exact Index Correction, Noise-Gated Hybrid Crystallized Mode, Quantized Cold State & Batched Serving
+
+- **Pre-RoPE Keys in `PinnedSinkWardArchive`:** Stores unrotated (pre-RoPE) keys with cluster indices for true Exact Index Correction, preventing rotary phase cancellation on distant merges.
+- **Noise-Gated `attention_mode="hybrid_crystallized"`:** Combines zero-gradient Crystallized Attention with `O(L)` Regime-3 ambient noise shedding.
+- **Quantized & Authenticated Cold Crystallized State:** Supports cold Ward atom INT4/INT8 serialization (`quantize_atoms_bits=4|8`) and per-repo HMAC-SHA256 authentication on `CrystallizedModelState`.
+- **Batched `query_ids [B, Q]` Serving (`B >= 1`):** Supports batched queries in both `CLSV2Engine.query()` and `query_crystallized()`.
+- **Automated Python + Rust CI:** Added GitHub Actions workflow ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) running `pytest -v`, `cargo test`, and `cargo clippy -- -D warnings`.
+
+### Previously in `v1.3.0`: Crystallized Attention, Systems Hardening & Issue #1 Ablations
 
 - **Zero-Gradient Crystallized Attention (`hybrid_cls_v2/crystallized.py`):** Inspired by Foss (2026), partitions full-attention heads by causal normalized entropy into **diffuse heads** (`FixedStateCarrier`: strictly `O(1)` associative state + pinned sink + recent frontier) and **sharp recall heads** (`PinnedSinkWardArchive`: pinned first-token sink + recent frontier + vectorized Ward minimum-variance merging with exact `log(count)` logit bias and index correction). Supports zero-gradient `prefill_crystallized()`, incremental `O(|diff|)` `append_crystallized()`, non-mutating `query_crystallized()`, pickle-free binary serialization, HuggingFace `CausalLM` compatibility, and `HybridServingRouter` (`attention_mode="crystallized"` / `force_mode="crystallized"`).
 - **Systems, Quantization & Security Hardening:**

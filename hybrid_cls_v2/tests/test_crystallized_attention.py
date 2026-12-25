@@ -687,7 +687,7 @@ def test_engine_prefill_and_query_crystallized() -> None:
         assert p.grad is None, f"Unexpected gradient on parameter {name}"
 
     # Verify top-level package exports and version bump
-    assert hybrid_cls_v2.__version__ == "1.3.0"
+    assert hybrid_cls_v2.__version__ == "1.4.0"
     for sym in (
         "CrystallizedConfig",
         "HeadSharpnessReport",
@@ -1016,3 +1016,299 @@ def test_hf_causallm_prefill_query_and_append() -> None:
     # Also verify binary round-trip on the HF CausalLM state
     restored = CrystallizedModelState.from_bytes(state2.to_bytes())
     assert torch.equal(crystallize_model_query(hf_model, restored, query_ids), logits)
+
+
+# ---------------------------------------------------------------------------
+# 14. v1.4.0: Pre-RoPE Ward Keys (Exactness & Anti-Phase Preservation)
+# ---------------------------------------------------------------------------
+
+
+def test_pre_rope_ward_exactness_and_phase_preservation() -> None:
+    """Pre-RoPE Ward matches Full KV within capacity (atol=1e-4) and prevents RoPE phase cancellation on merge."""
+    torch.manual_seed(1401)
+    # 1. Model-level exactness vs Full KV with use_pre_rope_ward=True
+    model_cfg = Qwen4HybridMiniConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=128,
+        rope_theta=10000.0,
+        layer_types=("full_attention", "full_attention"),
+    )
+    model = Qwen4HybridMiniModel(model_cfg).eval()
+    cryst_cfg = CrystallizedConfig(
+        pin_sink_tokens=2,
+        frontier_tokens=20,
+        ward_atoms=32,
+        sharpness_threshold=1.0,
+        use_pre_rope_ward=True,
+    )
+    ctx_ids = torch.randint(0, model_cfg.vocab_size, (1, 34))
+    query_ids = torch.randint(0, model_cfg.vocab_size, (1, 8))
+    full_ids = torch.cat([ctx_ids, query_ids], dim=1)
+
+    with torch.no_grad():
+        ref_logits, _ = model.forward_with_kv(full_ids)
+        ref_query_logits = ref_logits[:, -query_ids.shape[1] :, :]
+
+    state = crystallize_model_prefill(model, ctx_ids, config=cryst_cfg, chunk_size=12)
+    for layer_state in state.full_attn_layers.values():
+        assert layer_state.rope_theta == pytest.approx(10000.0)
+        assert layer_state.ward_archive is not None
+        assert layer_state.ward_archive.rope_theta == pytest.approx(10000.0)
+
+    logits = crystallize_model_query(model, state, query_ids)
+    assert torch.allclose(logits, ref_query_logits, atol=1e-4, rtol=1e-4)
+
+    # Serialization must preserve rope_theta and produce bit-identical logits
+    restored = CrystallizedModelState.from_bytes(state.to_bytes())
+    for layer_state in restored.full_attn_layers.values():
+        assert layer_state.rope_theta == pytest.approx(10000.0)
+        assert layer_state.ward_archive is not None
+        assert layer_state.ward_archive.rope_theta == pytest.approx(10000.0)
+    assert torch.equal(crystallize_model_query(model, restored, query_ids), logits)
+
+    # 2. Anti-phase cancellation test: merging identical pre-RoPE keys across positions 0..5 (~2*pi rad
+    # for dim pair 0 where inv_freq = 1.0). Post-RoPE averaging cancels the vector norm (< 0.5),
+    # whereas pre-RoPE Ward preserves the exact key norm (4.0) and rotates cleanly at the mean position!
+    h, d = 1, 8
+    theta = 10000.0
+    k_base = torch.zeros(1, h, 1, d)
+    k_base[:, :, :, 0] = 4.0
+    cfg_pre = CrystallizedConfig(pin_sink_tokens=0, frontier_tokens=0, ward_atoms=1, use_pre_rope_ward=True)
+    cfg_post = CrystallizedConfig(pin_sink_tokens=0, frontier_tokens=0, ward_atoms=1, use_pre_rope_ward=False)
+
+    k_ident_pre = k_base.expand(1, h, 6, d).clone()
+    k_ident_post = _apply_rope(k_ident_pre, 0, theta)
+    v_ident = torch.ones(1, h, 6, d)
+
+    arch_pre = PinnedSinkWardArchive(num_heads=h, head_dim=d, config=cfg_pre, rope_theta=theta)
+    arch_post = PinnedSinkWardArchive(num_heads=h, head_dim=d, config=cfg_post, rope_theta=None)
+
+    arch_pre.update(k_ident_pre, v_ident)
+    arch_post.update(k_ident_post, v_ident)
+
+    # Pre-RoPE atom retains exact norm 4.0, whereas post-RoPE atom norm collapses (< 0.5) due to phase cancellation
+    pre_norm = float(arch_pre.atom_k[0, 0].norm().item())
+    post_norm = float(arch_post.atom_k[0, 0].norm().item())
+    assert pre_norm == pytest.approx(4.0, abs=1e-4)
+    assert post_norm < 0.5
+    assert arch_pre.atom_pos[0, 0].item() == pytest.approx(2.5, abs=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# 15. v1.4.0: Noise-Gated Crystallized Streaming (noise_mask)
+# ---------------------------------------------------------------------------
+
+
+def test_noise_mask_skips_pure_noise_and_filters_mixed_chunks() -> None:
+    """noise_mask skips state updates on pure noise chunks and filters noise tokens in mixed chunks."""
+    torch.manual_seed(1402)
+    model_cfg = Qwen4HybridMiniConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=128,
+    )
+    model = Qwen4HybridMiniModel(model_cfg).eval()
+    cryst_cfg = CrystallizedConfig(
+        pin_sink_tokens=2,
+        frontier_tokens=16,
+        ward_atoms=16,
+        sharpness_threshold=0.35,
+    )
+
+    clean_ctx = torch.randint(0, model_cfg.vocab_size, (1, 32))
+    noise_ctx = torch.randint(0, model_cfg.vocab_size, (1, 40))
+    query_ids = torch.randint(0, model_cfg.vocab_size, (1, 6))
+
+    base_state = crystallize_model_prefill(model, clean_ctx, config=cryst_cfg, chunk_size=16)
+    snap = _snapshot_model_state(base_state)
+    logits_before = crystallize_model_query(model, base_state, query_ids)
+
+    # 1. Pure noise append: state tensors and total_tokens_seen must remain untouched; noise_tokens_skipped == 40
+    pure_noise_mask = torch.ones(40, dtype=torch.bool)
+    after_noise = crystallize_model_append(
+        model, base_state, noise_ctx, chunk_size=16, noise_mask=pure_noise_mask
+    )
+    assert after_noise.noise_tokens_skipped == 40
+    _assert_state_unchanged(after_noise, snap)
+    logits_after = crystallize_model_query(model, after_noise, query_ids)
+    assert torch.equal(logits_before, logits_after)
+
+    # 2. Mixed chunk prefill: 12 signal + 20 noise tokens in 32-token stream
+    mixed_ids = torch.randint(0, model_cfg.vocab_size, (1, 32))
+    mixed_mask = torch.zeros(32, dtype=torch.bool)
+    mixed_mask[8:16] = True   # 8 noise in first 16-token chunk (mixed)
+    mixed_mask[16:28] = True  # 12 noise in second 16-token chunk (mixed)
+    mixed_state = crystallize_model_prefill(model, mixed_ids, config=cryst_cfg, chunk_size=16, noise_mask=mixed_mask)
+    assert mixed_state.noise_tokens_skipped == 20
+    assert mixed_state.total_tokens_seen == 12
+    for layer_state in mixed_state.full_attn_layers.values():
+        assert layer_state.total_tokens_seen == 12
+
+    # Serialization preserves noise_tokens_skipped
+    restored = CrystallizedModelState.from_bytes(mixed_state.to_bytes())
+    assert restored.noise_tokens_skipped == 20
+    assert restored.total_tokens_seen == 12
+
+
+# ---------------------------------------------------------------------------
+# 16. v1.4.0: Cold Ward Atom Quantization (INT8 & INT4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+def test_cold_ward_atom_quantization_roundtrip(bits: int) -> None:
+    """INT8 and INT4 cold Ward atom quantization shrinks payload size while keeping sink/frontier exact and logits close."""
+    torch.manual_seed(1403)
+    model_cfg = Qwen4HybridMiniConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=128,
+    )
+    model = Qwen4HybridMiniModel(model_cfg).eval()
+    cryst_cfg = CrystallizedConfig(
+        pin_sink_tokens=2,
+        frontier_tokens=16,
+        ward_atoms=32,
+        sharpness_threshold=1.0,  # ensure Ward archive is populated
+    )
+    ctx_ids = torch.randint(0, model_cfg.vocab_size, (1, 128))
+    query_ids = torch.randint(0, model_cfg.vocab_size, (1, 8))
+
+    state = crystallize_model_prefill(model, ctx_ids, config=cryst_cfg, chunk_size=32)
+    raw_bytes = state.to_bytes()
+    quant_bytes = state.to_bytes(quantize_atoms_bits=bits)
+    assert len(quant_bytes) < len(raw_bytes)
+
+    if bits == 4:
+        int8_bytes = state.to_bytes(quantize_atoms_bits=8)
+        assert len(quant_bytes) < len(int8_bytes) < len(raw_bytes)
+
+    restored = CrystallizedModelState.from_bytes(quant_bytes)
+    assert restored.total_tokens_seen == state.total_tokens_seen
+
+    # Sink and frontier must remain bitwise exact
+    for idx, orig_layer in state.full_attn_layers.items():
+        rest_layer = restored.full_attn_layers[idx]
+        assert orig_layer.ward_archive is not None and rest_layer.ward_archive is not None
+        assert torch.equal(rest_layer.ward_archive.sink_k, orig_layer.ward_archive.sink_k)
+        assert torch.equal(rest_layer.ward_archive.sink_v, orig_layer.ward_archive.sink_v)
+        assert torch.equal(rest_layer.ward_archive.frontier_k, orig_layer.ward_archive.frontier_k)
+        assert torch.equal(rest_layer.ward_archive.frontier_v, orig_layer.ward_archive.frontier_v)
+        assert torch.equal(rest_layer.ward_archive.atom_counts, orig_layer.ward_archive.atom_counts)
+        assert torch.equal(rest_layer.ward_archive.atom_pos, orig_layer.ward_archive.atom_pos)
+
+    logits_orig = crystallize_model_query(model, state, query_ids)
+    logits_quant = crystallize_model_query(model, restored, query_ids)
+    max_diff = float((logits_orig - logits_quant).abs().max().item())
+    tol = 0.05 if bits == 8 else 0.35
+    assert max_diff < tol, f"Quantized ({bits}-bit) logits drifted too far: max_diff={max_diff}"
+
+
+# ---------------------------------------------------------------------------
+# 17. v1.4.0: Per-Repo HMAC-SHA256 Authentication (CMSA Envelope)
+# ---------------------------------------------------------------------------
+
+
+def test_crystallized_model_state_hmac_auth_and_cross_repo_rejection() -> None:
+    """CMSA HMAC-SHA256 envelope detects tampering, missing/wrong keys, and cross-repo substitution."""
+    torch.manual_seed(1404)
+    model_cfg = Qwen4HybridMiniConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=128,
+    )
+    model = Qwen4HybridMiniModel(model_cfg).eval()
+    cryst_cfg = CrystallizedConfig(pin_sink_tokens=2, frontier_tokens=16, ward_atoms=16)
+    ctx_ids = torch.randint(0, model_cfg.vocab_size, (1, 48))
+    query_ids = torch.randint(0, model_cfg.vocab_size, (1, 6))
+
+    state = crystallize_model_prefill(model, ctx_ids, config=cryst_cfg, chunk_size=16)
+    key = b"test-hmac-secret-key-2026"
+    signed = state.to_bytes(repo_id="org/repo-alpha", hmac_key=key)
+    assert signed[:4] == b"CMSA"
+
+    # Valid round-trip with matching repo_id and key
+    restored = CrystallizedModelState.from_bytes(signed, expected_repo_id="org/repo-alpha", hmac_key=key)
+    assert torch.equal(
+        crystallize_model_query(model, state, query_ids),
+        crystallize_model_query(model, restored, query_ids),
+    )
+
+    # Missing hmac_key rejected
+    with pytest.raises(ValueError, match="hmac_key"):
+        CrystallizedModelState.from_bytes(signed)
+
+    # Wrong hmac_key rejected
+    with pytest.raises(ValueError, match="HMAC"):
+        CrystallizedModelState.from_bytes(signed, expected_repo_id="org/repo-alpha", hmac_key=b"wrong-key")
+
+    # Cross-repo substitution rejected
+    with pytest.raises(ValueError, match="Repository ID mismatch"):
+        CrystallizedModelState.from_bytes(signed, expected_repo_id="org/repo-beta", hmac_key=key)
+
+    # Bit-flip tampering in payload rejected
+    tampered = bytearray(signed)
+    tampered[-1] ^= 0x01
+    with pytest.raises(ValueError, match="HMAC"):
+        CrystallizedModelState.from_bytes(bytes(tampered), expected_repo_id="org/repo-alpha", hmac_key=key)
+
+    # Unsigned CMST remains 100% backwards-compatible
+    unsigned = state.to_bytes()
+    assert unsigned[:4] == b"CMST"
+    restored_unsigned = CrystallizedModelState.from_bytes(unsigned)
+    assert restored_unsigned.total_tokens_seen == state.total_tokens_seen
+
+
+# ---------------------------------------------------------------------------
+# 18. v1.4.0: Batched Queries (B >= 1) in crystallize_model_query
+# ---------------------------------------------------------------------------
+
+
+def test_crystallize_model_query_batched_parity_and_non_mutating() -> None:
+    """Batched B=4 crystallize_model_query matches B=1 elementwise (atol=1e-5) without mutating state."""
+    torch.manual_seed(1405)
+    model_cfg = Qwen4HybridMiniConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=128,
+    )
+    model = Qwen4HybridMiniModel(model_cfg).eval()
+    cryst_cfg = CrystallizedConfig(
+        pin_sink_tokens=2,
+        frontier_tokens=16,
+        ward_atoms=16,
+        sharpness_threshold=0.35,
+    )
+
+    ctx_ids = torch.randint(0, model_cfg.vocab_size, (1, 80))
+    batch_queries = torch.randint(0, model_cfg.vocab_size, (4, 10))
+
+    state = crystallize_model_prefill(model, ctx_ids, config=cryst_cfg, chunk_size=32)
+    snap = _snapshot_model_state(state)
+
+    logits_batched = crystallize_model_query(model, state, batch_queries)
+    assert logits_batched.shape == (4, 10, model_cfg.vocab_size)
+    assert torch.isfinite(logits_batched).all()
+    _assert_state_unchanged(state, snap)
+
+    for b in range(4):
+        logits_single = crystallize_model_query(model, state, batch_queries[b : b + 1])
+        assert torch.allclose(logits_batched[b : b + 1], logits_single, atol=1e-5, rtol=1e-5)
+    _assert_state_unchanged(state, snap)
+
