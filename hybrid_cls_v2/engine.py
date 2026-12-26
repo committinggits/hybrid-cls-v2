@@ -957,3 +957,51 @@ class CLSV2Engine:
             new_token_ids,
             chunk_size=eff_chunk_size,
         )
+
+    @torch.no_grad()
+    def prefill_dyadic(
+        self,
+        model: nn.Module,
+        token_ids: torch.Tensor,
+        dyadic_config: Optional[Any] = None,
+        chunk_size: Optional[int] = None,
+    ) -> Any:
+        """Zero-gradient 2nd-order cumulant Dyadic Attention streaming prefill."""
+        from .dyadic_attention import DyadicAttentionConfig, dyadic_model_prefill
+
+        if self.config.fp32_router_guard:
+            enforce_fp32_routers(model, strict=False)
+
+        cfg = dyadic_config if dyadic_config is not None else DyadicAttentionConfig()
+        eff_chunk_size = int(self.config.chunk_size if chunk_size is None else chunk_size)
+        return dyadic_model_prefill(
+            model=model,
+            token_ids=token_ids,
+            config=cfg,
+            chunk_size=eff_chunk_size,
+        )
+
+    @torch.no_grad()
+    def query_dyadic(
+        self,
+        model: nn.Module,
+        state: Any,
+        query_ids: torch.Tensor,
+    ) -> Tuple[torch.Tensor, float]:
+        """Serve a non-mutating query `[B, Q]` (B >= 1) or `[Q]` against a `DyadicModelState`, returning `(logits, query_ms)`."""
+        from .dyadic_attention import dyadic_model_query
+
+        t0 = time.perf_counter()
+        if query_ids.ndim == 1:
+            query_ids = query_ids.unsqueeze(0)
+        if query_ids.ndim != 2 or query_ids.shape[0] < 1:
+            raise ValueError(
+                f"Expected query_ids shape [B, Q] (B >= 1) or [Q], got {tuple(query_ids.shape)}"
+            )
+        logits = dyadic_model_query(
+            model=model,
+            state=state,
+            query_ids=query_ids,
+        )
+        query_ms = (time.perf_counter() - t0) * 1000.0
+        return logits, query_ms

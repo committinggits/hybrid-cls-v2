@@ -1,0 +1,563 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+"""Comprehensive tests for 2nd-Order Dyadic Cumulant + Low-Frequency Pi_B Block-Retrieved Attention."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from hybrid_cls_v2.dyadic_attention import (
+    DyadicAttentionConfig,
+    DyadicBlockArchive,
+    DyadicModelState,
+    apply_rope_delta,
+    dyadic_model_prefill,
+    dyadic_model_query,
+    low_freq_subspace_mask,
+    uniform_quantize,
+)
+from hybrid_cls_v2.model_compat import (
+    Qwen4HybridMiniConfig,
+    Qwen4HybridMiniModel,
+    _apply_rope,
+)
+
+
+def _exact_causal_rope_attention(
+    q_raw: torch.Tensor,  # [B, H_q, D] pre-RoPE at t_pos
+    k_raw: torch.Tensor,  # [H_kv, T, D] pre-RoPE for positions 0..T-1
+    v: torch.Tensor,      # [H_kv, T, D]
+    t_pos: int,
+    theta: float = 10000.0,
+) -> torch.Tensor:
+    """Reference exact causal RoPE softmax attention for a single query at `t_pos`."""
+    bsz, h_q, d = q_raw.shape
+    h_kv, t_len, _ = k_raw.shape
+    n_rep = h_q // h_kv
+    valid_t = min(t_len, t_pos + 1)
+
+    k_sub = k_raw[:, :valid_t, :]
+    v_sub = v[:, :valid_t, :]
+    k_pos = torch.arange(0, valid_t, device=q_raw.device, dtype=torch.float32)
+
+    q_rot = apply_rope_delta(q_raw, float(t_pos), theta=theta).float()  # [B, H_q, D]
+    k_rot = apply_rope_delta(k_sub, k_pos, theta=theta).float()         # [H_kv, valid_t, D]
+    if n_rep > 1:
+        k_rot = k_rot.repeat_interleave(n_rep, dim=0)
+        v_sub = v_sub.repeat_interleave(n_rep, dim=0)
+
+    logits = torch.einsum("bhd,htd->bht", q_rot, k_rot) / math.sqrt(float(d))
+    weights = F.softmax(logits, dim=-1)
+    out = torch.einsum("bht,htd->bhd", weights, v_sub.float())
+    return out.to(dtype=q_raw.dtype)
+
+
+# ---------------------------------------------------------------------------
+# 1. Exact Mathematical Primitives
+# ---------------------------------------------------------------------------
+
+
+def test_apply_rope_delta_group_properties_and_compat():
+    torch.manual_seed(42)
+    x = torch.randn(2, 4, 13, 32)
+    pos_offset = 7
+    positions = torch.arange(pos_offset, pos_offset + 13, dtype=torch.float32)
+
+    # Exact match with model_compat._apply_rope
+    ref = _apply_rope(x, pos_offset=pos_offset, theta=10000.0)
+    got = apply_rope_delta(x, positions, theta=10000.0)
+    assert torch.allclose(got, ref, atol=1e-6)
+
+    # Exact inverse: R(-p) R(p) = I
+    inv = apply_rope_delta(got, -positions, theta=10000.0)
+    assert torch.allclose(inv, x, atol=1e-5)
+
+    # Group homomorphism: R(a) R(b) = R(a + b)
+    a, b = 11.25, -4.75
+    ab_seq = apply_rope_delta(apply_rope_delta(x, b, theta=10000.0), a, theta=10000.0)
+    ab_direct = apply_rope_delta(x, a + b, theta=10000.0)
+    assert torch.allclose(ab_seq, ab_direct, atol=1e-5)
+
+    # Relative inner-product invariance: <R(a) q, R(b) k> == <R(a - b) q, k>
+    q = torch.randn(4, 32)
+    k = torch.randn(4, 32)
+    lhs = (apply_rope_delta(q, a) * apply_rope_delta(k, b)).sum(dim=-1)
+    rhs = (apply_rope_delta(q, a - b) * k).sum(dim=-1)
+    assert torch.allclose(lhs, rhs, atol=1e-5)
+
+
+def test_uniform_quantize_exact_and_constant_vector():
+    torch.manual_seed(0)
+    x = torch.randn(8, 32)
+    q3 = uniform_quantize(x, bits=3)
+    q4 = uniform_quantize(x, bits=4)
+
+    assert q3.shape == x.shape
+    assert torch.isfinite(q3).all()
+    assert torch.isfinite(q4).all()
+    # Higher bit width strictly reduces quantization MSE
+    err3 = (x - q3).pow(2).mean().item()
+    err4 = (x - q4).pow(2).mean().item()
+    assert err4 < err3
+
+    # Constant vectors must reconstruct exactly without NaN
+    const = torch.full((4, 16), 3.14159)
+    const_q = uniform_quantize(const, bits=3)
+    assert torch.isfinite(const_q).all()
+    assert torch.allclose(const_q, const, atol=1e-6)
+
+    zeros = torch.zeros(3, 16)
+    zeros_q = uniform_quantize(zeros, bits=4)
+    assert torch.isfinite(zeros_q).all()
+    assert torch.equal(zeros_q, zeros)
+
+
+def test_low_freq_subspace_mask():
+    head_dim = 64
+    block_size = 16
+    theta = 10000.0
+    mask = low_freq_subspace_mask(head_dim, block_size, theta=theta)
+    assert mask.shape == (head_dim,)
+    assert mask.dtype == torch.bool
+    # Paired symmetry (m, m + d/2)
+    half = head_dim // 2
+    assert torch.equal(mask[:half], mask[half:])
+    # Highest frequency m=0 has theta_0=1.0 -> 1.0 * 15 >= pi/2 -> False
+    assert not bool(mask[0].item())
+    # Lowest frequency m=half-1 has theta ~ 1e-4 -> True
+    assert bool(mask[half - 1].item())
+    # Larger block_size -> subset of low-frequency coordinates
+    mask_large = low_freq_subspace_mask(head_dim, block_size=64, theta=theta)
+    assert int(mask_large.sum().item()) <= int(mask.sum().item())
+    assert bool(((~mask) & mask_large).any().item()) is False
+
+
+# ---------------------------------------------------------------------------
+# 2. Token Conservation & Dyadic Carry-Chain Bound
+# ---------------------------------------------------------------------------
+
+
+def test_token_conservation_and_dyadic_bound():
+    torch.manual_seed(7)
+    cfg = DyadicAttentionConfig(
+        sink_tokens=4,
+        block_size=8,
+        hot_blocks=3,
+        top_k_blocks=4,
+        enable_cumulant_delta=True,
+        use_quantized_cold=True,
+    )
+    archive = DyadicBlockArchive(num_heads=4, num_kv_heads=2, head_dim=32, config=cfg)
+
+    # Stream 280 tokens (produces > 30 cold blocks, exercising repeated dyadic merges)
+    total_len = 280
+    k_all = torch.randn(2, total_len, 32)
+    v_all = torch.randn(2, total_len, 32)
+    q_all = torch.randn(1, 4, total_len, 32)
+
+    checkpoints = {0, 3, 4, 15, 27, 28, 35, 36, 44, 60, 91, 92, 155, 156, 200, 279}
+    for t in range(total_len):
+        archive.append(k_all[:, t : t + 1, :], v_all[:, t : t + 1, :], is_pre_rope=True)
+        if t in checkpoints:
+            _, info = archive.attend_query(q_all[:, :, t, :], t_pos=t)
+            stats = archive.token_conservation_stats(info["retrieved_blocks"])
+            assert stats["exact_conservation"], f"Failed conservation at t={t}: {stats}"
+            assert stats["conserved_total"] == t + 1
+            assert stats["dyadic_bound_satisfied"], f"Dyadic bound violated at t={t}: {stats}"
+
+            # Also verify |M_t| == popcount(num_cold_blocks) <= floor(log2(s_t - S)) + 1
+            m_blocks = archive.num_cold_blocks
+            assert info["dyadic_node_count"] == m_blocks.bit_count()
+            if m_blocks > 0:
+                s_t_minus_S = archive.s_t - cfg.sink_tokens
+                assert info["dyadic_node_count"] <= int(math.floor(math.log2(s_t_minus_S))) + 1
+
+            # Also test conservation with arbitrary manual retrieved_blocks subsets
+            if m_blocks >= 3:
+                manual_stats = archive.token_conservation_stats([0, m_blocks // 2, m_blocks - 1])
+                assert manual_stats["exact_conservation"]
+                assert manual_stats["conserved_total"] == t + 1
+
+
+# ---------------------------------------------------------------------------
+# 3. Virtual Position Invariants
+# ---------------------------------------------------------------------------
+
+
+def test_virtual_position_invariants():
+    torch.manual_seed(11)
+    cfg = DyadicAttentionConfig(
+        sink_tokens=4,
+        block_size=16,
+        hot_blocks=4,
+        top_k_blocks=3,
+    )
+    S, B, W_B, k = cfg.sink_tokens, cfg.block_size, cfg.hot_blocks, cfg.top_k_blocks
+    bound = S + (k + W_B) * B
+
+    archive = DyadicBlockArchive(num_heads=4, num_kv_heads=2, head_dim=32, config=cfg)
+    total_len = 220
+    k_all = torch.randn(2, total_len, 32)
+    v_all = torch.randn(2, total_len, 32)
+    q = torch.randn(1, 4, 32)
+
+    for t in range(total_len):
+        archive.append(k_all[:, t : t + 1, :], v_all[:, t : t + 1, :], is_pre_rope=True)
+        if t in (0, 3, 4, 67, 68, 83, 84, 150, 219):
+            _, info = archive.attend_query(q, t_pos=t)
+            assert info["virtual_pos_bound"] == bound
+            assert info["max_virtual_pos"] < bound, (
+                f"max_virtual_pos={info['max_virtual_pos']} >= bound={bound} at t={t}"
+            )
+            # Verify relative position invariant p_tilde(t) - p_tilde(j) == t - j for all j in [s_t, t]
+            s_t = archive.s_t
+            if t >= S:
+                for ret_ids in info["retrieved_blocks"]:
+                    num_ret = len(ret_ids)
+                    p_t = S + num_ret * B + (t - s_t)
+                    assert p_t < bound
+                    for j in range(s_t, t + 1):
+                        p_j = S + num_ret * B + (j - s_t)
+                        assert p_t - p_j == t - j
+                        assert p_j < bound
+
+
+# ---------------------------------------------------------------------------
+# 4. Exact Numerical Match Within Hot Window (t < S + W_B * B)
+# ---------------------------------------------------------------------------
+
+
+def test_exact_match_within_hot_window():
+    torch.manual_seed(123)
+    cfg = DyadicAttentionConfig(
+        sink_tokens=4,
+        block_size=8,
+        hot_blocks=4,
+        top_k_blocks=2,
+        rope_theta=10000.0,
+    )
+    hot_limit = cfg.sink_tokens + cfg.hot_blocks * cfg.block_size  # 36
+    h_q, h_kv, d = 4, 2, 32
+
+    k_raw = torch.randn(h_kv, hot_limit, d)
+    v = torch.randn(h_kv, hot_limit, d)
+    q_raw = torch.randn(2, h_q, hot_limit, d)
+
+    # Test both pre-RoPE ingestion and post-RoPE ingestion (is_pre_rope=False)
+    archive_pre = DyadicBlockArchive(h_q, h_kv, d, config=cfg)
+    archive_post = DyadicBlockArchive(h_q, h_kv, d, config=cfg)
+
+    pos_all = torch.arange(0, hot_limit, dtype=torch.float32)
+    k_post = apply_rope_delta(k_raw, pos_all, theta=cfg.rope_theta)
+
+    for t in range(hot_limit):
+        archive_pre.append(k_raw[:, t : t + 1, :], v[:, t : t + 1, :], is_pre_rope=True)
+        archive_post.append(k_post[:, t : t + 1, :], v[:, t : t + 1, :], is_pre_rope=False)
+        assert archive_pre.num_cold_blocks == 0
+
+        if t in (0, 3, 4, 15, hot_limit - 1):
+            ref = _exact_causal_rope_attention(q_raw[:, :, t, :], k_raw, v, t_pos=t, theta=cfg.rope_theta)
+            got_pre, _ = archive_pre.attend_query(q_raw[:, :, t, :], t_pos=t)
+            got_post, _ = archive_post.attend_query(q_raw[:, :, t, :], t_pos=t)
+            assert torch.allclose(got_pre, ref, atol=1e-5), (
+                f"Pre-RoPE mismatch at t={t}: max_err={(got_pre - ref).abs().max().item()}"
+            )
+            assert torch.allclose(got_post, ref, atol=1e-5), (
+                f"Post-RoPE mismatch at t={t}: max_err={(got_post - ref).abs().max().item()}"
+            )
+
+    # Also test 4D attend_query([B, H_q, T_q, D])
+    q_multi = q_raw[:, :, hot_limit - 3 : hot_limit, :]
+    got_4d, _ = archive_pre.attend_query(q_multi, t_pos=hot_limit - 3)
+    assert got_4d.shape == q_multi.shape
+    for i in range(3):
+        t = hot_limit - 3 + i
+        ref_i = _exact_causal_rope_attention(q_raw[:, :, t, :], k_raw, v, t_pos=t, theta=cfg.rope_theta)
+        assert torch.allclose(got_4d[:, :, i, :], ref_i, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# 5. 2nd-Order Cumulant Correction Strictly Reduces Error on High-Variance Clusters
+# ---------------------------------------------------------------------------
+
+
+def test_cumulant_delta_reduces_error_on_high_variance_clusters():
+    torch.manual_seed(99)
+    # Construct a sequence where merged cold blocks have high key variance along
+    # the low-frequency dimensions (so R(j) is nearly constant within each block,
+    # isolating the exact Jensen / 2nd-order cumulant gap) and distinct values
+    # vs the hot window.
+    S, B, W_B = 2, 16, 1
+    d = 32
+    cfg_on = DyadicAttentionConfig(
+        sink_tokens=S,
+        block_size=B,
+        hot_blocks=W_B,
+        top_k_blocks=0,  # Force all cold blocks to remain in M_t
+        rope_theta=1e6,  # High theta so low-freq variance dominates cleanly
+        enable_cumulant_delta=True,
+        use_quantized_cold=False,
+    )
+    cfg_off = DyadicAttentionConfig(
+        sink_tokens=S,
+        block_size=B,
+        hot_blocks=W_B,
+        top_k_blocks=0,
+        rope_theta=1e6,
+        enable_cumulant_delta=False,
+        use_quantized_cold=False,
+    )
+
+    arch_on = DyadicBlockArchive(num_heads=2, num_kv_heads=1, head_dim=d, config=cfg_on)
+    arch_off = DyadicBlockArchive(num_heads=2, num_kv_heads=1, head_dim=d, config=cfg_off)
+
+    # 2 sinks + 4 cold blocks (64 tokens, merged into 1 dyadic node of 64) + 16 hot tokens = 82
+    n_cold_toks = 4 * B
+    n_hot_toks = B
+    total_len = S + n_cold_toks + n_hot_toks
+
+    k_all = torch.zeros(1, total_len, d)
+    v_all = torch.zeros(1, total_len, d)
+
+    # Sinks & hot tokens: low-variance keys near 0, value = +e_0
+    k_all[:, :S, :] = 0.05 * torch.randn(1, S, d)
+    v_all[:, :S, 0] = 1.0
+    k_all[:, S + n_cold_toks :, :] = 0.05 * torch.randn(1, n_hot_toks, d)
+    v_all[:, S + n_cold_toks :, 0] = 1.0
+
+    # Cold cluster: zero-mean HIGH-variance Gaussian keys, value = +e_1
+    k_cold = 2.0 * torch.randn(1, n_cold_toks, d)
+    k_cold = k_cold - k_cold.mean(dim=1, keepdim=True)  # exact zero mean, high variance
+    k_all[:, S : S + n_cold_toks, :] = k_cold
+    v_all[:, S : S + n_cold_toks, 1] = 1.0
+
+    arch_on.append(k_all, v_all, is_pre_rope=True)
+    arch_off.append(k_all, v_all, is_pre_rope=True)
+    assert arch_on.num_cold_blocks == 4
+
+    # Evaluate across 16 random queries at t = total_len - 1
+    t_pos = total_len - 1
+    queries = torch.randn(16, 2, d)
+    ref = _exact_causal_rope_attention(queries, k_all, v_all, t_pos=t_pos, theta=cfg_on.rope_theta)
+    out_on, _ = arch_on.attend_query(queries, t_pos=t_pos)
+    out_off, _ = arch_off.attend_query(queries, t_pos=t_pos)
+
+    err_on = (out_on - ref).pow(2).mean().item()
+    err_off = (out_off - ref).pow(2).mean().item()
+    assert err_on < err_off, (
+        f"Expected 2nd-order cumulant Delta_b to reduce error: err_on={err_on:.6f} vs err_off={err_off:.6f}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Pi_B + Q_4 Routing Retrieves Buried Needle Block at 100% Recall
+# ---------------------------------------------------------------------------
+
+
+def test_pi_b_q4_routing_needle_recall():
+    torch.manual_seed(2026)
+    cfg = DyadicAttentionConfig(
+        sink_tokens=4,
+        block_size=16,
+        hot_blocks=2,
+        top_k_blocks=1,
+        rope_theta=10000.0,
+        use_quantized_cold=True,
+    )
+    h_q, h_kv, d = 4, 2, 64
+    pi_b = low_freq_subspace_mask(d, cfg.block_size, theta=cfg.rope_theta)
+    assert int(pi_b.sum().item()) > 0
+
+    num_cold_target = 24
+    needle_block = 7
+    total_len = cfg.sink_tokens + (num_cold_target + cfg.hot_blocks) * cfg.block_size
+
+    hits = 0
+    trials = 5
+    for trial in range(trials):
+        torch.manual_seed(500 + trial)
+        archive = DyadicBlockArchive(h_q, h_kv, d, config=cfg)
+
+        # Background noise keys
+        k_all = 0.25 * torch.randn(h_kv, total_len, d)
+        v_all = torch.randn(h_kv, total_len, d)
+
+        # Plant a strong low-frequency needle signature in `needle_block`
+        needle_dir = torch.randn(h_kv, d) * pi_b.float()
+        needle_dir = needle_dir / needle_dir.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+        b_start = cfg.sink_tokens + needle_block * cfg.block_size
+        b_end = b_start + cfg.block_size
+        k_all[:, b_start:b_end, :] = (
+            4.0 * needle_dir.unsqueeze(1) + 0.1 * torch.randn(h_kv, cfg.block_size, d)
+        )
+
+        archive.append(k_all, v_all, is_pre_rope=True)
+        assert archive.num_cold_blocks >= num_cold_target
+
+        # Query aligned with needle_dir in one query head per GQA group
+        q = torch.zeros(1, h_q, d)
+        for h in range(h_kv):
+            q[0, h * (h_q // h_kv), :] = needle_dir[h] * 3.0
+
+        _, info = archive.attend_query(q, t_pos=total_len - 1)
+        if all(needle_block in ret for ret in info["retrieved_blocks"]):
+            hits += 1
+
+    assert hits == trials, f"Expected 100% needle recall, got {hits}/{trials}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Quantized Cold Storage Memory Reduction
+# ---------------------------------------------------------------------------
+
+
+def test_quantized_cold_exact_bytes_smaller():
+    torch.manual_seed(17)
+    cfg_q = DyadicAttentionConfig(
+        sink_tokens=4, block_size=16, hot_blocks=2, top_k_blocks=2, use_quantized_cold=True
+    )
+    cfg_fp = DyadicAttentionConfig(
+        sink_tokens=4, block_size=16, hot_blocks=2, top_k_blocks=2, use_quantized_cold=False
+    )
+    arch_q = DyadicBlockArchive(4, 2, 64, config=cfg_q)
+    arch_fp = DyadicBlockArchive(4, 2, 64, config=cfg_fp)
+
+    k = torch.randn(2, 200, 64)
+    v = torch.randn(2, 200, 64)
+    arch_q.append(k, v)
+    arch_fp.append(k, v)
+
+    assert arch_q.num_cold_blocks > 0
+    assert arch_q.exact_bytes() > 0
+    assert arch_q.exact_bytes() < arch_fp.exact_bytes()
+
+
+# ---------------------------------------------------------------------------
+# 8. End-to-End Model-Level Helpers (Qwen4HybridMiniModel + HF wrapper)
+# ---------------------------------------------------------------------------
+
+
+def test_dyadic_model_prefill_and_query_exact_within_hot_window():
+    torch.manual_seed(42)
+    mcfg = Qwen4HybridMiniConfig(
+        vocab_size=64,
+        hidden_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=64,
+        num_experts=2,
+        num_experts_per_tok=1,
+    )
+    model = Qwen4HybridMiniModel(mcfg).eval()
+
+    dcfg = DyadicAttentionConfig(
+        sink_tokens=4,
+        block_size=16,
+        hot_blocks=4,
+        top_k_blocks=2,
+    )
+    # L + Q = 32 + 6 = 38 <= S + W_B * B = 68 (strictly inside hot window)
+    prefill_ids = torch.randint(0, mcfg.vocab_size, (1, 32))
+    query_ids = torch.randint(0, mcfg.vocab_size, (1, 6))
+
+    with torch.no_grad():
+        ref_prefill_logits, ref_kv = model.forward_with_kv(prefill_ids)
+        ref_query_logits, _ = model.forward_with_kv(query_ids, past_kv=ref_kv, pos_offset=32)
+
+    state = dyadic_model_prefill(model, prefill_ids, config=dcfg, chunk_size=64)
+    assert isinstance(state, DyadicModelState)
+    assert state.total_tokens_seen == 32
+    assert state.last_logits is not None
+    assert torch.allclose(state.last_logits, ref_prefill_logits[:, -1:, :], atol=1e-5)
+
+    got_query_logits = dyadic_model_query(model, state, query_ids)
+    assert got_query_logits.shape == ref_query_logits.shape
+    assert torch.allclose(got_query_logits, ref_query_logits, atol=1e-5)
+    # Non-mutating check
+    assert state.total_tokens_seen == 32
+
+
+def test_dyadic_model_long_prefill_and_batched_query_parity():
+    torch.manual_seed(77)
+    mcfg = Qwen4HybridMiniConfig(
+        vocab_size=64,
+        hidden_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=64,
+        num_experts=2,
+        num_experts_per_tok=1,
+    )
+    model = Qwen4HybridMiniModel(mcfg).eval()
+
+    dcfg = DyadicAttentionConfig(
+        sink_tokens=4,
+        block_size=8,
+        hot_blocks=2,
+        top_k_blocks=2,
+        enable_cumulant_delta=True,
+        use_quantized_cold=True,
+    )
+    # 90 tokens > S + W_B * B = 20 -> triggers cold blocks + dyadic carry-chain merges
+    prefill_ids = torch.randint(0, mcfg.vocab_size, (1, 90))
+    state = dyadic_model_prefill(model, prefill_ids, config=dcfg, chunk_size=32)
+
+    assert state.total_tokens_seen == 90
+    assert state.exact_bytes() > 0
+    assert len(state.full_attn_layers) == 1  # layer 3 in 3:1 hybrid
+    archive = next(iter(state.full_attn_layers.values()))
+    assert archive.num_cold_blocks > 0
+    stats = archive.token_conservation_stats()
+    assert stats["exact_conservation"]
+    assert stats["dyadic_bound_satisfied"]
+
+    bytes_before = state.exact_bytes()
+
+    # Batched B=3 query parity vs single-item queries
+    batch_q = torch.randint(0, mcfg.vocab_size, (3, 5))
+    batched_logits = dyadic_model_query(model, state, batch_q)
+    assert batched_logits.shape == (3, 5, mcfg.vocab_size)
+    assert torch.isfinite(batched_logits).all()
+
+    for b in range(3):
+        single_logits = dyadic_model_query(model, state, batch_q[b : b + 1])
+        assert torch.allclose(batched_logits[b], single_logits[0], atol=1e-5)
+
+    # Confirm state was not mutated by any query
+    assert state.total_tokens_seen == 90
+    assert state.exact_bytes() == bytes_before
+
+
+def test_dyadic_model_hf_style_backbone_wrapper():
+    """Verify compatibility with HuggingFace `model.model.{embed_tokens, layers, norm}` layout."""
+    torch.manual_seed(55)
+    mcfg = Qwen4HybridMiniConfig(vocab_size=32, hidden_size=32, num_hidden_layers=4)
+    inner = Qwen4HybridMiniModel(mcfg).eval()
+
+    class _HFWrapper(nn.Module):
+        def __init__(self, core: Qwen4HybridMiniModel) -> None:
+            super().__init__()
+            self.config = core.config
+            self.model = nn.Module()
+            self.model.embed_tokens = core.embed_tokens
+            self.model.layers = core.layers
+            self.model.norm = core.norm
+            self.lm_head = core.lm_head
+
+    wrapped = _HFWrapper(inner).eval()
+    cfg = DyadicAttentionConfig(sink_tokens=2, block_size=8, hot_blocks=2, top_k_blocks=2)
+    tokens = torch.randint(0, 32, (40,))
+    query = torch.randint(0, 32, (2, 4))
+
+    s_direct = dyadic_model_prefill(inner, tokens, config=cfg, chunk_size=16)
+    s_wrap = dyadic_model_prefill(wrapped, tokens, config=cfg, chunk_size=16)
+    q_direct = dyadic_model_query(inner, s_direct, query)
+    q_wrap = dyadic_model_query(wrapped, s_wrap, query)
+
+    assert torch.allclose(q_direct, q_wrap, atol=1e-6)

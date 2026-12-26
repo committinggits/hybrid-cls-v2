@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
-"""Controlled 5-Way Ablation & Crystallized Attention Benchmark (GitHub Issue #1).
+"""Controlled 6-Way Ablation, Crystallized & Dyadic Attention Benchmark (GitHub Issue #1).
 
 Directly addresses GitHub Issue #1 ("Ablations for fast-weight-only recall and
-long-horizon capability retention") and compares Crystallized Attention on the
-exact same `Qwen4HybridMiniModel` with ZERO SPILL fallback:
+long-horizon capability retention") and compares Crystallized Attention and
+2nd-Order Cumulant Dyadic Attention on the exact same `Qwen4HybridMiniModel`
+with ZERO SPILL fallback:
 
   1. `full_kv`          : Native Full KV cache (O(L) reference)
   2. `hippocampus_only` : CLSV2Engine with `ttt_steps=0, use_hypernet_init=False`
@@ -12,6 +13,8 @@ exact same `Qwen4HybridMiniModel` with ZERO SPILL fallback:
   4. `hybrid_cls_v2`    : CLSV2Engine with both Neocortex + Hippocampus enabled
   5. `crystallized`     : Zero-gradient `crystallize_model_prefill` + `crystallize_model_query`
                           (Fixed-State Carriers + Pinned-Sink Ward KV + exact log(count) bias)
+  6. `dyadic`           : Zero-gradient `dyadic_model_prefill` + `dyadic_model_query`
+                          (2nd-order cumulant Delta_b + binary carry-chain merges + exact subtraction)
 
 Metrics reported (markdown table + optional JSON via `--output`):
   - `next_token_kl_vs_full_kv`  : Mean KL(p_full_kv || p_mode) across in-context queries
@@ -52,6 +55,11 @@ from hybrid_cls_v2 import (
 from hybrid_cls_v2.crystallized import (
     CrystallizedConfig,
     crystallize_model_prefill,
+)
+from hybrid_cls_v2.dyadic_attention import (
+    DyadicAttentionConfig,
+    dyadic_model_prefill,
+    dyadic_model_query,
 )
 
 try:
@@ -377,6 +385,47 @@ def run_benchmark(
         )
     )
 
+    # ------------------------------------------------------------------
+    # 6. Dyadic Attention (Zero-gradient 2nd-order cumulant dyadic archive)
+    # ------------------------------------------------------------------
+    dyadic_cfg = DyadicAttentionConfig()
+    _sync_device(device)
+    dt0 = time.perf_counter()
+    dyadic_state = dyadic_model_prefill(model, prefix_ids, config=dyadic_cfg, chunk_size=128)
+    _sync_device(device)
+    dyadic_prefill_ms = (time.perf_counter() - dt0) * 1000.0
+    dyadic_state_bytes = (
+        dyadic_state.exact_bytes()
+        if hasattr(dyadic_state, "exact_bytes")
+        else measure_physical_tensor_bytes(dyadic_state)
+    )
+
+    dyadic_kls: List[float] = []
+    dyadic_agrees: List[float] = []
+    dyadic_q_times: List[float] = []
+    for qids, ref_l in zip(query_ids_list, ref_query_logits):
+        _sync_device(device)
+        qt0 = time.perf_counter()
+        d_logits = dyadic_model_query(model, dyadic_state, qids)
+        cand_l = d_logits[:, -1, :]
+        _sync_device(device)
+        dyadic_q_times.append((time.perf_counter() - qt0) * 1000.0)
+        dyadic_kls.append(_next_token_kl(ref_l, cand_l))
+        dyadic_agrees.append(_top1_match(ref_l, cand_l))
+
+    # Dyadic Attention is strictly zero-gradient: base model weights are never mutated.
+    rows.append(
+        AblationRow(
+            mode="dyadic",
+            next_token_kl_vs_full_kv=sum(dyadic_kls) / max(len(dyadic_kls), 1),
+            top1_agree_vs_full_kv=sum(dyadic_agrees) / max(len(dyadic_agrees), 1),
+            prefill_ms=dyadic_prefill_ms,
+            query_ms=sum(dyadic_q_times) / max(len(dyadic_q_times), 1),
+            state_bytes=dyadic_state_bytes,
+            unrelated_prompt_drift_kl=0.0,
+        )
+    )
+
     return {
         "length": int(length),
         "budget_bytes": int(budget_bytes),
@@ -390,7 +439,7 @@ def run_benchmark(
 
 def format_markdown_table(report: Dict[str, object]) -> str:
     lines = [
-        f"### 5-Way Ablation & Crystallized Attention (L={report['length']}, "
+        f"### 6-Way Ablation: CLS-v2, Crystallized & Dyadic Attention (L={report['length']}, "
         f"B={report['budget_bytes']} B, device={report['device']}, SPILL=OFF)",
         "",
         "| Mode | Next-Tok KL vs Full KV | Top-1 Agree | Prefill (ms) | Query (ms) | State Bytes | Unrelated Drift KL |",
@@ -411,8 +460,8 @@ def format_markdown_table(report: Dict[str, object]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="5-way ablation benchmark (Full KV, Hippocampus-only, Neocortex-only, "
-        "Hybrid CLS-v2, Crystallized Attention) with zero SPILL fallback."
+        description="6-way ablation benchmark (Full KV, Hippocampus-only, Neocortex-only, "
+        "Hybrid CLS-v2, Crystallized Attention, Dyadic Attention) with zero SPILL fallback."
     )
     parser.add_argument("--length", type=int, default=512, help="Prefix length in tokens (default: 512)")
     parser.add_argument(

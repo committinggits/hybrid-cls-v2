@@ -138,6 +138,55 @@ def _raw_bytes_to_tensor(
     return t, offset + nbytes
 
 
+def _compute_cumulant_delta(
+    q_f: torch.Tensor,
+    var_k: torch.Tensor,
+    atom_pos: torch.Tensor,
+    rope_theta: Optional[float],
+    use_pre_rope_ward: bool,
+    n_rep: int,
+) -> torch.Tensor:
+    """Compute 2nd-order cumulant variance correction Delta_b (`[B, H_q, T_q, M_a]`).
+
+    For pre-RoPE Ward keys rotated at `atom_pos`, rotates the diagonal covariance
+    `diag(var_k)` by `R(atom_pos)` in O(H * M_a * D) with zero 5D intermediates:
+      q^T R(p) diag(v1, v2) R(p)^T q
+      = q1^2 (v1 cos^2 + v2 sin^2) + q2^2 (v1 sin^2 + v2 cos^2)
+        + 2 q1 q2 (v1 - v2) cos sin
+    """
+    d_k = q_f.shape[-1]
+    if use_pre_rope_ward and rope_theta is not None:
+        half = d_k // 2
+        inv_freq = 1.0 / (
+            float(rope_theta) ** (torch.arange(0, half, device=var_k.device, dtype=torch.float32) / float(half))
+        )
+        freqs = atom_pos.to(device=var_k.device, dtype=torch.float32).unsqueeze(-1) * inv_freq
+        cos = freqs.cos()
+        sin = freqs.sin()
+        cos2 = cos * cos
+        sin2 = sin * sin
+        cossin = cos * sin
+
+        v1, v2 = var_k[..., :half], var_k[..., half:]
+        var_rot = torch.cat([v1 * cos2 + v2 * sin2, v1 * sin2 + v2 * cos2], dim=-1)
+        var_cross = (v1 - v2) * cossin
+        if n_rep > 1:
+            var_rot = var_rot.repeat_interleave(n_rep, dim=0)
+            var_cross = var_cross.repeat_interleave(n_rep, dim=0)
+
+        q_sq = q_f.pow(2)
+        q_cross = 2.0 * q_f[..., :half] * q_f[..., half:]
+        quad = (
+            torch.einsum("bhtd,hmd->bhtm", q_sq, var_rot)
+            + torch.einsum("bhtd,hmd->bhtm", q_cross, var_cross)
+        ).clamp(min=0.0)
+        return quad / (2.0 * float(d_k))
+
+    if n_rep > 1:
+        var_k = var_k.repeat_interleave(n_rep, dim=0)
+    return torch.einsum("bhtd,hmd->bhtm", q_f.pow(2), var_k) / (2.0 * float(d_k))
+
+
 # ---------------------------------------------------------------------------
 # 1. Configuration
 # ---------------------------------------------------------------------------
@@ -156,6 +205,7 @@ class CrystallizedConfig:
     use_index_correction: bool = True
     top1_mass_threshold: float = 0.60
     use_pre_rope_ward: bool = True
+    use_cumulant_delta: bool = True
 
     def __post_init__(self) -> None:
         if self.frontier_tokens < 0:
@@ -657,6 +707,7 @@ class FixedStateCarrier:
             use_index_correction=self.config.use_index_correction,
             top1_mass_threshold=self.config.top1_mass_threshold,
             use_pre_rope_ward=self.config.use_pre_rope_ward,
+            use_cumulant_delta=self.config.use_cumulant_delta,
         )
         copy = FixedStateCarrier(
             num_heads=self.num_heads,
@@ -836,9 +887,10 @@ class FixedStateCarrier:
 
 
 _PSWA_MAGIC = b"PSWA"
-_PSWA_VERSION = 2
+_PSWA_VERSION = 3
 _PSWA_HEADER_V1_FMT = "<4sBBIIIIIIIIIddBB"
-_PSWA_HEADER_FMT = "<4sBBIIIIIIIIIddddBBBBB"
+_PSWA_HEADER_V2_FMT = "<4sBBIIIIIIIIIddddBBBBB"
+_PSWA_HEADER_FMT = "<4sBBIIIIIIIIIddddBBBBBB"
 
 
 class PinnedSinkWardArchive:
@@ -846,14 +898,15 @@ class PinnedSinkWardArchive:
 
     Per KV-head fixed-capacity tensors (allocated once, mutated in-place):
       - `sink_k, sink_v`: `[H, S, D]` (pinned first `S` tokens, immutable once filled)
-      - `atom_k, atom_v`: `[H, R, D]`, `atom_counts`: `[H, R]` (fp32), `atom_pos`: `[H, R]` (fp32)
+      - `atom_k, atom_v`: `[H, R, D]`, `atom_k2`: `[H, R, D]` (fp32 mean squared keys),
+        `atom_counts`: `[H, R]` (fp32), `atom_pos`: `[H, R]` (fp32)
       - `frontier_k, frontier_v`: `[H, F, D]`, `frontier_pos`: `[H, F]` (fp32)
 
     When `frontier` overflows, oldest tokens move into the Ward archive. When
     archive entries exceed `R`, pairs minimizing Ward's minimum-variance criterion
       Delta_E(i, j) = (c_i * c_j / (c_i + c_j)) * (||k_i - k_j||^2 + ||v_i - v_j||^2)
-    are merged (vectorized across heads), updating `c_new`, `k_new`, `v_new`, and
-    count-weighted mean position `pos_new`.
+    are merged (vectorized across heads), updating `c_new`, `k_new`, `v_new`,
+    count-weighted mean squared key `k2_new`, and count-weighted mean position `pos_new`.
     """
 
     def __init__(
@@ -881,6 +934,7 @@ class PinnedSinkWardArchive:
 
         self.atom_k = torch.zeros((self.num_heads, r_cap, self.head_dim), dtype=dtype, device=self.device)
         self.atom_v = torch.zeros((self.num_heads, r_cap, self.head_dim), dtype=dtype, device=self.device)
+        self.atom_k2 = torch.zeros((self.num_heads, r_cap, self.head_dim), dtype=torch.float32, device=self.device)
         self.atom_counts = torch.zeros((self.num_heads, r_cap), dtype=torch.float32, device=self.device)
         self.atom_pos = torch.zeros((self.num_heads, r_cap), dtype=torch.float32, device=self.device)
 
@@ -898,17 +952,19 @@ class PinnedSinkWardArchive:
         self,
         k_pool: torch.Tensor,
         v_pool: torch.Tensor,
+        k2_pool: torch.Tensor,
         c_pool: torch.Tensor,
         p_pool: torch.Tensor,
         target_r: int,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Vectorized Ward minimum-variance merging reducing `M` atoms down to `target_r`."""
         h_dim, m_len, d_dim = k_pool.shape
         if m_len <= target_r:
-            return k_pool, v_pool, c_pool, p_pool
+            return k_pool, v_pool, k2_pool, c_pool, p_pool
 
         kf = k_pool.float().clone()
         vf = v_pool.float().clone()
+        k2f = k2_pool.float().clone()
         cf = c_pool.float().clone()
         pf = p_pool.float().clone()
 
@@ -950,13 +1006,15 @@ class PinnedSinkWardArchive:
             w_i = (c_i * inv_c).unsqueeze(-1)  # [H, 1]
             w_j = (c_j * inv_c).unsqueeze(-1)
 
-            k_new = w_i * kf[head_idx, idx_i] + w_j * kf[head_idx, idx_j]  # [H, D]
-            v_new = w_i * vf[head_idx, idx_i] + w_j * vf[head_idx, idx_j]  # [H, D]
+            k_new = w_i * kf[head_idx, idx_i] + w_j * kf[head_idx, idx_j]      # [H, D]
+            v_new = w_i * vf[head_idx, idx_i] + w_j * vf[head_idx, idx_j]      # [H, D]
+            k2_new = w_i * k2f[head_idx, idx_i] + w_j * k2f[head_idx, idx_j]   # [H, D]
             p_new = (c_i * pf[head_idx, idx_i] + c_j * pf[head_idx, idx_j]) * inv_c
 
             # Write merged atom into slot idx_i, retire slot idx_j
             kf[head_idx, idx_i] = k_new
             vf[head_idx, idx_i] = v_new
+            k2f[head_idx, idx_i] = k2_new
             cf[head_idx, idx_i] = c_new
             pf[head_idx, idx_i] = p_new
             new_norm = k_new.pow(2).sum(dim=-1) + v_new.pow(2).sum(dim=-1)  # [H]
@@ -988,9 +1046,10 @@ class PinnedSinkWardArchive:
         # Sorting alive descending or using nonzero preserves deterministic order
         out_k = kf[alive].view(h_dim, target_r, d_dim)
         out_v = vf[alive].view(h_dim, target_r, d_dim)
+        out_k2 = k2f[alive].view(h_dim, target_r, d_dim)
         out_c = cf[alive].view(h_dim, target_r)
         out_p = pf[alive].view(h_dim, target_r)
-        return out_k, out_v, out_c, out_p
+        return out_k, out_v, out_k2, out_c, out_p
 
     @torch.no_grad()
     def _push_to_ward(self, k_ov: torch.Tensor, v_ov: torch.Tensor, pos_ov: torch.Tensor) -> None:
@@ -1006,28 +1065,34 @@ class PinnedSinkWardArchive:
             end = min(start + step, ov_len)
             kb = k_ov[:, start:end]
             vb = v_ov[:, start:end]
+            k2b = kb.float().pow(2)
             pb = pos_ov[:, start:end]
             cb = torch.ones((self.num_heads, end - start), dtype=torch.float32, device=self.device)
 
             if self.active_atoms > 0:
                 k_pool = torch.cat([self.atom_k[:, : self.active_atoms], kb], dim=1)
                 v_pool = torch.cat([self.atom_v[:, : self.active_atoms], vb], dim=1)
+                k2_pool = torch.cat([self.atom_k2[:, : self.active_atoms], k2b], dim=1)
                 c_pool = torch.cat([self.atom_counts[:, : self.active_atoms], cb], dim=1)
                 p_pool = torch.cat([self.atom_pos[:, : self.active_atoms], pb], dim=1)
             else:
-                k_pool, v_pool, c_pool, p_pool = kb, vb, cb, pb
+                k_pool, v_pool, k2_pool, c_pool, p_pool = kb, vb, k2b, cb, pb
 
             m_len = int(k_pool.shape[1])
             if m_len <= r_cap:
                 self.atom_k[:, :m_len].copy_(k_pool.to(dtype=self.dtype))
                 self.atom_v[:, :m_len].copy_(v_pool.to(dtype=self.dtype))
+                self.atom_k2[:, :m_len].copy_(k2_pool)
                 self.atom_counts[:, :m_len].copy_(c_pool)
                 self.atom_pos[:, :m_len].copy_(p_pool)
                 self.active_atoms = m_len
             else:
-                out_k, out_v, out_c, out_p = self._ward_compress_pool(k_pool, v_pool, c_pool, p_pool, r_cap)
+                out_k, out_v, out_k2, out_c, out_p = self._ward_compress_pool(
+                    k_pool, v_pool, k2_pool, c_pool, p_pool, r_cap
+                )
                 self.atom_k.copy_(out_k.to(dtype=self.dtype))
                 self.atom_v.copy_(out_v.to(dtype=self.dtype))
+                self.atom_k2.copy_(out_k2)
                 self.atom_counts.copy_(out_c)
                 self.atom_pos.copy_(out_p)
                 self.active_atoms = r_cap
@@ -1178,6 +1243,23 @@ class PinnedSinkWardArchive:
         logits = torch.matmul(q_f, k_all.unsqueeze(0).transpose(-2, -1)) / math.sqrt(float(d_k))
         logits = logits + log_bias.view(1, q_heads, 1, m_total)
 
+        if self.config.use_cumulant_delta and self.active_atoms > 0:
+            var_k = (
+                self.atom_k2[:, : self.active_atoms]
+                - self.atom_k[:, : self.active_atoms].float().pow(2)
+            ).clamp(min=0.0)
+            delta_b = _compute_cumulant_delta(
+                q_f,
+                var_k,
+                self.atom_pos[:, : self.active_atoms],
+                self.rope_theta,
+                self.config.use_pre_rope_ward,
+                n_rep,
+            )
+            atom_start = self.active_sink
+            atom_end = atom_start + self.active_atoms
+            logits[:, :, :, atom_start:atom_end] = logits[:, :, :, atom_start:atom_end] + delta_b
+
         if query_pos is not None and self.config.use_index_correction:
             if isinstance(query_pos, int):
                 q_p = torch.arange(query_pos, query_pos + t_q, device=self.device, dtype=torch.float32)
@@ -1302,6 +1384,23 @@ class PinnedSinkWardArchive:
         logits = torch.matmul(q_f, k_all.transpose(-2, -1)) / math.sqrt(float(d_k))
         logits = logits + log_bias.view(1, q_heads, 1, m_total)
 
+        if self.config.use_cumulant_delta and self.active_atoms > 0:
+            var_k = (
+                self.atom_k2[:, : self.active_atoms]
+                - self.atom_k[:, : self.active_atoms].float().pow(2)
+            ).clamp(min=0.0)
+            delta_b = _compute_cumulant_delta(
+                q_f,
+                var_k,
+                self.atom_pos[:, : self.active_atoms],
+                self.rope_theta,
+                self.config.use_pre_rope_ward,
+                n_rep,
+            )
+            atom_start = self.active_sink
+            atom_end = atom_start + self.active_atoms
+            logits[:, :, :, atom_start:atom_end] = logits[:, :, :, atom_start:atom_end] + delta_b
+
         if query_pos is None:
             q_p = torch.arange(
                 self.total_tokens_seen,
@@ -1330,6 +1429,7 @@ class PinnedSinkWardArchive:
                 self.sink_v,
                 self.atom_k,
                 self.atom_v,
+                self.atom_k2,
                 self.atom_counts,
                 self.atom_pos,
                 self.frontier_k,
@@ -1350,6 +1450,7 @@ class PinnedSinkWardArchive:
             use_index_correction=self.config.use_index_correction,
             top1_mass_threshold=self.config.top1_mass_threshold,
             use_pre_rope_ward=self.config.use_pre_rope_ward,
+            use_cumulant_delta=self.config.use_cumulant_delta,
         )
         copy = PinnedSinkWardArchive(
             num_heads=self.num_heads,
@@ -1363,6 +1464,7 @@ class PinnedSinkWardArchive:
         copy.sink_v.copy_(self.sink_v)
         copy.atom_k.copy_(self.atom_k)
         copy.atom_v.copy_(self.atom_v)
+        copy.atom_k2.copy_(self.atom_k2)
         copy.atom_counts.copy_(self.atom_counts)
         copy.atom_pos.copy_(self.atom_pos)
         copy.frontier_k.copy_(self.frontier_k)
@@ -1412,6 +1514,7 @@ class PinnedSinkWardArchive:
             1 if self.config.use_pre_rope_ward else 0,
             has_rope_theta,
             quant_bits,
+            1 if self.config.use_cumulant_delta else 0,
         )
         parts: List[bytes] = [
             header,
@@ -1444,6 +1547,7 @@ class PinnedSinkWardArchive:
                 _tensor_to_raw_bytes(self.frontier_k),
                 _tensor_to_raw_bytes(self.frontier_v),
                 _tensor_to_raw_bytes(self.frontier_pos),
+                _tensor_to_raw_bytes(self.atom_k2),
             ]
         )
         return b"".join(parts)
@@ -1454,7 +1558,7 @@ class PinnedSinkWardArchive:
         data: bytes,
         device: Union[str, torch.device] = "cpu",
     ) -> "PinnedSinkWardArchive":
-        """Deserialize archive from bytes produced by `to_bytes()` (v1 and v2)."""
+        """Deserialize archive from bytes produced by `to_bytes()` (v1, v2, and v3)."""
         if len(data) < 6:
             raise ValueError("Truncated PinnedSinkWardArchive payload")
         magic, version = struct.unpack("<4sB", data[:5])
@@ -1486,6 +1590,38 @@ class PinnedSinkWardArchive:
             rope_theta: Optional[float] = None
             use_pre_rope_ward = True
             quant_bits = 0
+            use_cumulant_delta = True
+        elif version == 2:
+            header_size = struct.calcsize(_PSWA_HEADER_V2_FMT)
+            if len(data) < header_size:
+                raise ValueError("Truncated PinnedSinkWardArchive payload")
+            (
+                _,
+                _,
+                dtype_code,
+                num_heads,
+                head_dim,
+                s_cap,
+                r_cap,
+                f_cap,
+                total_tokens_seen,
+                active_sink,
+                active_atoms,
+                active_frontier,
+                sharpness_threshold,
+                carrier_decay,
+                top1_mass_threshold,
+                rope_theta_val,
+                use_log_count_bias,
+                use_index_correction,
+                use_pre_rope_ward,
+                has_rope_theta,
+                quant_bits,
+            ) = struct.unpack(_PSWA_HEADER_V2_FMT, data[:header_size])
+            rope_theta = float(rope_theta_val) if has_rope_theta else None
+            if quant_bits not in (0, 4, 8):
+                raise ValueError(f"Unsupported PinnedSinkWardArchive quant_bits: {quant_bits}")
+            use_cumulant_delta = True
         elif version == _PSWA_VERSION:
             header_size = struct.calcsize(_PSWA_HEADER_FMT)
             if len(data) < header_size:
@@ -1512,6 +1648,7 @@ class PinnedSinkWardArchive:
                 use_pre_rope_ward,
                 has_rope_theta,
                 quant_bits,
+                use_cumulant_delta,
             ) = struct.unpack(_PSWA_HEADER_FMT, data[:header_size])
             rope_theta = float(rope_theta_val) if has_rope_theta else None
             if quant_bits not in (0, 4, 8):
@@ -1533,6 +1670,7 @@ class PinnedSinkWardArchive:
             use_index_correction=bool(use_index_correction),
             top1_mass_threshold=top1_mass_threshold,
             use_pre_rope_ward=bool(use_pre_rope_ward),
+            use_cumulant_delta=bool(use_cumulant_delta),
         )
         archive = cls(
             num_heads=num_heads,
@@ -1597,6 +1735,12 @@ class PinnedSinkWardArchive:
         archive.frontier_v.copy_(t.to(device=dev))
         t, off = _raw_bytes_to_tensor(view, off, (num_heads, f_cap), torch.float32)
         archive.frontier_pos.copy_(t.to(device=dev))
+
+        if version >= 3:
+            t, off = _raw_bytes_to_tensor(view, off, (num_heads, r_cap, head_dim), torch.float32)
+            archive.atom_k2.copy_(t.to(device=dev))
+        else:
+            archive.atom_k2.copy_(archive.atom_k.float().pow(2))
 
         archive.total_tokens_seen = int(total_tokens_seen)
         archive.active_sink = int(active_sink)
@@ -1848,6 +1992,7 @@ class CrystallizedAttentionLayerState:
             use_index_correction=self.config.use_index_correction,
             top1_mass_threshold=self.config.top1_mass_threshold,
             use_pre_rope_ward=self.config.use_pre_rope_ward,
+            use_cumulant_delta=self.config.use_cumulant_delta,
         )
         copy = CrystallizedAttentionLayerState(
             layer_idx=self.layer_idx,
@@ -2031,6 +2176,7 @@ class CrystallizedAttentionLayerState:
             layer.ward_archive = PinnedSinkWardArchive.from_bytes(
                 bytes(view[off : off + ward_len]), device=device
             )
+            layer.config.use_cumulant_delta = layer.ward_archive.config.use_cumulant_delta
             off += ward_len
         else:
             layer.ward_archive = None
@@ -2098,6 +2244,7 @@ class CrystallizedModelState:
             use_index_correction=self.config.use_index_correction,
             top1_mass_threshold=self.config.top1_mass_threshold,
             use_pre_rope_ward=self.config.use_pre_rope_ward,
+            use_cumulant_delta=self.config.use_cumulant_delta,
         )
         full_copy = {idx: layer.clone() for idx, layer in self.full_attn_layers.items()}
         linear_copy = {

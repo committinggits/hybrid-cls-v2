@@ -29,7 +29,13 @@ Both modes are benchmarked side-by-side below on live `48 GB L40S` silicon (pure
 
 ---
 
-## What's New in `v1.4.0`: Pre-RoPE Exact Index Correction, Noise-Gated Hybrid Crystallized Mode, Quantized Cold State & Batched Serving
+## What's New in `v1.5.0`: 2nd-Order Cumulant Dyadic Attention
+
+- **2nd-Order Cumulant-Corrected Dyadic Attention (`hybrid_cls_v2/dyadic_attention.py`):** Zero-gradient streaming attention compression with exact 2nd-order cumulant variance correction ($\Delta_b$), binary carry-chain merges $\mathcal{M}_t$ bounded by $|\mathcal{M}_t| \le \lfloor \log_2 M \rfloor + 1$, exact additive subtraction $\mathcal{M}_t \ominus \mathcal{U}_t$ preserving the conservation law $|\mathcal{H}_t| + |\mathcal{U}_t| + \sum m_b = t + 1$, RoPE low-frequency subspace projection $\Pi_B$ with $Q_4$ routing centroids and $Q_3$ retrieved K/V, and bounded virtual positions $\tilde{p}_t(j) < S + (k + W_B) B$. Exposed via `CLSV2Engine.prefill_dyadic()` / `query_dyadic()` and top-level exports (`DyadicAttentionConfig`, `DyadicBlockArchive`, `DyadicModelState`, `dyadic_model_prefill`, `dyadic_model_query`).
+- **2nd-Order Cumulant $\Delta_b$ Upgrade in `PinnedSinkWardArchive`:** Adds exact 2nd-order cumulant variance correction (`use_cumulant_delta=True`) to Crystallized Attention's Ward-merged archive slots.
+- **6-Way Issue #1 Ablation Benchmark (`benchmarks/bench_ablation_and_crystallized.py`):** Adds `dyadic` as the 6th controlled ablation mode alongside `full_kv`, `hippocampus_only`, `neocortex_only`, `hybrid_cls_v2`, and `crystallized` with zero `SPILL` fallback and `0.000000` held-out unrelated prompt drift KL.
+
+### Previously in `v1.4.0`: Pre-RoPE Exact Index Correction, Noise-Gated Hybrid Crystallized Mode, Quantized Cold State & Batched Serving
 
 - **Pre-RoPE Keys in `PinnedSinkWardArchive`:** Stores unrotated (pre-RoPE) keys with cluster indices for true Exact Index Correction, preventing rotary phase cancellation on distant merges.
 - **Noise-Gated `attention_mode="hybrid_crystallized"`:** Combines zero-gradient Crystallized Attention with `O(L)` Regime-3 ambient noise shedding.

@@ -335,12 +335,14 @@ def test_ward_archive_serialization_roundtrip(dtype: torch.dtype) -> None:
     assert restored.config.frontier_tokens == cfg.frontier_tokens
     assert restored.config.use_log_count_bias == cfg.use_log_count_bias
     assert restored.config.use_index_correction == cfg.use_index_correction
+    assert restored.config.use_cumulant_delta == cfg.use_cumulant_delta
     assert restored.exact_bytes() == archive.exact_bytes()
 
     assert torch.equal(restored.sink_k, archive.sink_k)
     assert torch.equal(restored.sink_v, archive.sink_v)
     assert torch.equal(restored.atom_k, archive.atom_k)
     assert torch.equal(restored.atom_v, archive.atom_v)
+    assert torch.equal(restored.atom_k2, archive.atom_k2)
     assert torch.equal(restored.atom_counts, archive.atom_counts)
     assert torch.equal(restored.atom_pos, archive.atom_pos)
     assert torch.equal(restored.frontier_k, archive.frontier_k)
@@ -466,6 +468,7 @@ def _snapshot_model_state(state: CrystallizedModelState) -> dict:
                 wa.sink_v.detach().clone(),
                 wa.atom_k.detach().clone(),
                 wa.atom_v.detach().clone(),
+                wa.atom_k2.detach().clone(),
                 wa.atom_counts.detach().clone(),
                 wa.atom_pos.detach().clone(),
                 wa.frontier_k.detach().clone(),
@@ -512,6 +515,7 @@ def _assert_state_unchanged(state: CrystallizedModelState, snap: dict) -> None:
                 wa.sink_v,
                 wa.atom_k,
                 wa.atom_v,
+                wa.atom_k2,
                 wa.atom_counts,
                 wa.atom_pos,
                 wa.frontier_k,
@@ -687,7 +691,7 @@ def test_engine_prefill_and_query_crystallized() -> None:
         assert p.grad is None, f"Unexpected gradient on parameter {name}"
 
     # Verify top-level package exports and version bump
-    assert hybrid_cls_v2.__version__ == "1.4.0"
+    assert hybrid_cls_v2.__version__ == "1.5.0"
     for sym in (
         "CrystallizedConfig",
         "HeadSharpnessReport",
@@ -1311,4 +1315,130 @@ def test_crystallize_model_query_batched_parity_and_non_mutating() -> None:
         logits_single = crystallize_model_query(model, state, batch_queries[b : b + 1])
         assert torch.allclose(logits_batched[b : b + 1], logits_single, atol=1e-5, rtol=1e-5)
     _assert_state_unchanged(state, snap)
+
+
+# ---------------------------------------------------------------------------
+# 19. v1.5.0: 2nd-Order Cumulant Variance Correction (Delta_b)
+# ---------------------------------------------------------------------------
+
+
+def test_ward_cumulant_delta_reduces_error_on_high_variance_clusters() -> None:
+    """2nd-order cumulant delta_b reduces error on high-variance clusters while preserving exactness & round-trip."""
+    torch.manual_seed(1501)
+    h, d = 2, 16
+    n_cluster = 32
+
+    # Build two clusters with identical mean key (0) and equal count (32), separated in value space
+    # so Ward merges all A tokens into 1 atom and all B tokens into 1 atom:
+    #   Cluster A: high variance along dim 0 (+1.5 / -1.5 -> mean=0, var=2.25), v=+10
+    #   Cluster B: zero variance (all 0.0 -> mean=0, var=0.0), v=-10
+    k_sink = torch.zeros(h, 1, d)
+    v_sink = torch.zeros(h, 1, d)
+
+    k_a = torch.zeros(h, n_cluster, d)
+    signs = torch.where(torch.arange(n_cluster) % 2 == 0, 1.5, -1.5)
+    k_a[:, :, 0] = signs.unsqueeze(0)
+    v_a = torch.full((h, n_cluster, d), 10.0)
+
+    k_b = torch.zeros(h, n_cluster, d)
+    v_b = torch.full((h, n_cluster, d), -10.0)
+
+    k_front = torch.zeros(h, 2, d)
+    v_front = torch.zeros(h, 2, d)
+
+    k_all = torch.cat([k_sink, k_a, k_b, k_front], dim=1)
+    v_all = torch.cat([v_sink, v_a, v_b, v_front], dim=1)
+
+    cfg_delta = CrystallizedConfig(
+        pin_sink_tokens=1, frontier_tokens=2, ward_atoms=2, use_cumulant_delta=True
+    )
+    cfg_no_delta = CrystallizedConfig(
+        pin_sink_tokens=1, frontier_tokens=2, ward_atoms=2, use_cumulant_delta=False
+    )
+
+    arch_delta = PinnedSinkWardArchive(num_heads=h, head_dim=d, config=cfg_delta)
+    arch_no_delta = PinnedSinkWardArchive(num_heads=h, head_dim=d, config=cfg_no_delta)
+    arch_delta.update(k_all, v_all)
+    arch_no_delta.update(k_all, v_all)
+
+    # Query aligned with high-variance dimension 0
+    q = torch.zeros(1, h, 1, d)
+    q[:, :, :, 0] = 3.0
+
+    ref_out = F.scaled_dot_product_attention(q, k_all.unsqueeze(0), v_all.unsqueeze(0), is_causal=False)
+    out_delta = arch_delta.attend(q)
+    out_no_delta = arch_no_delta.attend(q)
+
+    err_delta = float((out_delta - ref_out).abs().max().item())
+    err_no_delta = float((out_no_delta - ref_out).abs().max().item())
+    assert err_delta < err_no_delta * 0.25, f"Expected cumulant delta to cut error: {err_delta} vs {err_no_delta}"
+
+    # Verify attend_with_query_kv also benefits identically
+    k_q = torch.zeros(1, h, 1, d)
+    v_q = torch.zeros(1, h, 1, d)
+    ref_q = F.scaled_dot_product_attention(
+        q,
+        torch.cat([k_all.unsqueeze(0), k_q], dim=2),
+        torch.cat([v_all.unsqueeze(0), v_q], dim=2),
+        is_causal=False,
+    )
+    out_q_delta = arch_delta.attend_with_query_kv(q, k_q, v_q)
+    out_q_no_delta = arch_no_delta.attend_with_query_kv(q, k_q, v_q)
+    assert float((out_q_delta - ref_q).abs().max().item()) < float((out_q_no_delta - ref_q).abs().max().item()) * 0.25
+
+    # Verify pre-RoPE rotated diagonal variance path with rope_theta=10000.0
+    # Use a low-frequency dim pair (dim = d // 2 - 1) so intra-cluster RoPE phase spread is negligible
+    theta = 10000.0
+    k_rope_all = k_all.clone()
+    k_rope_all[:, :, 0] = 0.0
+    low_dim = d // 2 - 1
+    k_rope_all[:, 1 : 1 + n_cluster, low_dim] = signs.unsqueeze(0)
+    arch_rope_delta = PinnedSinkWardArchive(num_heads=h, head_dim=d, config=cfg_delta, rope_theta=theta)
+    arch_rope_no_delta = PinnedSinkWardArchive(num_heads=h, head_dim=d, config=cfg_no_delta, rope_theta=theta)
+    arch_rope_delta.update(k_rope_all, v_all)
+    arch_rope_no_delta.update(k_rope_all, v_all)
+
+    q_pre = torch.zeros(1, h, 1, d)
+    q_pre[:, :, :, low_dim] = 3.0
+    q_rot = _apply_rope(q_pre, k_rope_all.shape[1], theta)
+    k_rot_ref = _apply_rope(k_rope_all.unsqueeze(0), 0, theta)
+    ref_rope = F.scaled_dot_product_attention(q_rot, k_rot_ref, v_all.unsqueeze(0), is_causal=False)
+    err_rope_delta = float((arch_rope_delta.attend(q_rot) - ref_rope).abs().max().item())
+    err_rope_no_delta = float((arch_rope_no_delta.attend(q_rot) - ref_rope).abs().max().item())
+    assert err_rope_delta < err_rope_no_delta * 0.25
+
+    # Exactness (atol=1e-5) for unmerged tokens (L <= S + F + R): var_k == 0 -> delta_b == 0
+    l_unmerged = 24
+    cfg_exact = CrystallizedConfig(
+        pin_sink_tokens=2, frontier_tokens=10, ward_atoms=16, use_cumulant_delta=True
+    )
+    k_ex = torch.randn(1, h, l_unmerged, d)
+    v_ex = torch.randn(1, h, l_unmerged, d)
+    q_ex = torch.randn(1, h, l_unmerged, d)
+    arch_exact = PinnedSinkWardArchive(num_heads=h, head_dim=d, config=cfg_exact)
+    arch_exact.update(k_ex, v_ex)
+    var_unmerged = (
+        arch_exact.atom_k2[:, : arch_exact.active_atoms]
+        - arch_exact.atom_k[:, : arch_exact.active_atoms].float().pow(2)
+    ).abs().max().item()
+    assert var_unmerged < 1e-6
+    out_exact = arch_exact.attend(q_ex, query_pos=torch.arange(l_unmerged, dtype=torch.float32))
+    ref_exact = F.scaled_dot_product_attention(q_ex, k_ex, v_ex, is_causal=True)
+    assert torch.allclose(out_exact, ref_exact, atol=1e-5, rtol=1e-5)
+
+    # Serialization v3 round-trip & clone parity preserve atom_k2, use_cumulant_delta, and outputs bitwise
+    restored = PinnedSinkWardArchive.from_bytes(arch_delta.to_bytes())
+    assert restored.config.use_cumulant_delta is True
+    assert restored.exact_bytes() == arch_delta.exact_bytes()
+    assert torch.equal(restored.atom_k2, arch_delta.atom_k2)
+    assert torch.equal(restored.attend(q), out_delta)
+
+    restored_off = PinnedSinkWardArchive.from_bytes(arch_no_delta.to_bytes())
+    assert restored_off.config.use_cumulant_delta is False
+    assert torch.equal(restored_off.attend(q), out_no_delta)
+
+    cloned = arch_delta.clone()
+    assert torch.equal(cloned.atom_k2, arch_delta.atom_k2)
+    assert torch.equal(cloned.attend(q), out_delta)
+
 
