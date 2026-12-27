@@ -39,7 +39,7 @@ def _make_mini_model(seed: int = 1600) -> Qwen4HybridMiniModel:
 
 
 def test_v160_version_and_exports() -> None:
-    assert hybrid_cls_v2.__version__ == "1.6.0"
+    assert hybrid_cls_v2.__version__ == "1.6.1"
     assert "dyadic_model_append" in hybrid_cls_v2.__all__
     assert callable(dyadic_model_append)
 

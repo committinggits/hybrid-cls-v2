@@ -2575,14 +2575,27 @@ def _resolve_attn_meta(model: nn.Module, attn: nn.Module) -> Tuple[int, int, int
         else:
             n_kv_heads = n_heads
 
+    def _extract_rope_theta(obj: Any) -> Optional[float]:
+        if obj is None:
+            return None
+        direct = getattr(obj, "rope_theta", None)
+        if isinstance(direct, (int, float)) and direct > 0:
+            return float(direct)
+        rp = getattr(obj, "rope_parameters", None)
+        if isinstance(rp, dict):
+            val = rp.get("rope_theta")
+            if isinstance(val, (int, float)) and val > 0:
+                return float(val)
+        return None
+
     rope_theta: float = 10000.0
     for candidate in (
-        getattr(attn, "rope_theta", None),
-        getattr(attn_cfg, "rope_theta", None) if attn_cfg is not None else None,
-        getattr(cfg, "rope_theta", None) if cfg is not None else None,
+        _extract_rope_theta(attn),
+        _extract_rope_theta(attn_cfg),
+        _extract_rope_theta(cfg),
     ):
-        if isinstance(candidate, (int, float)) and candidate > 0:
-            rope_theta = float(candidate)
+        if candidate is not None:
+            rope_theta = candidate
             break
 
     return n_heads, n_kv_heads, head_dim, rope_theta

@@ -59,6 +59,7 @@ class DyadicAttentionConfig:
     enable_cumulant_delta: bool = True      # g_b \in {0, 1}
     use_quantized_cold: bool = True         # Q_4 routing centroids, Q_3 retrieved block K/V
     max_cold_blocks: Optional[int] = None   # Optional hard cap on retained cold blocks for O(log L) memory
+    cumulant_delta_max: Optional[float] = 2.0  # Smooth trust-region cap cap*tanh(Delta_b/cap) for pretrained outlier stability
 
     def __post_init__(self) -> None:
         if self.sink_tokens < 0:
@@ -74,6 +75,10 @@ class DyadicAttentionConfig:
         if self.max_cold_blocks is not None and self.max_cold_blocks < 0:
             raise ValueError(
                 f"max_cold_blocks must be >= 0 or None, got {self.max_cold_blocks}"
+            )
+        if self.cumulant_delta_max is not None and self.cumulant_delta_max <= 0.0:
+            raise ValueError(
+                f"cumulant_delta_max must be > 0 or None, got {self.cumulant_delta_max}"
             )
 
 
@@ -1076,6 +1081,9 @@ class DyadicBlockArchive:
                 if self.config.enable_cumulant_delta:
                     # Delta_b = (1 / 2d) * q_tilde^T diag(var_k)_+ q_tilde
                     delta_b = ((q_tilde * q_tilde) * var_k.unsqueeze(0)).sum(dim=-1) * inv_2d
+                    cap = self.config.cumulant_delta_max
+                    if cap is not None:
+                        delta_b = float(cap) * torch.tanh(delta_b / float(cap))
                     merged_logits = merged_logits + delta_b
 
                 logit_parts.append(merged_logits)
@@ -1368,6 +1376,9 @@ class DyadicBlockArchive:
                 merged_logits = merged_logits + torch.log(m_rem.clamp(min=1.0)).unsqueeze(2)
                 if self.config.enable_cumulant_delta:
                     delta_b = ((q_tilde * q_tilde) * var_k.unsqueeze(2)).sum(dim=-1) * inv_2d
+                    cap = self.config.cumulant_delta_max
+                    if cap is not None:
+                        delta_b = float(cap) * torch.tanh(delta_b / float(cap))
                     merged_logits = merged_logits + delta_b
                 merged_logits = merged_logits.masked_fill((m_rem <= 0.5).unsqueeze(2), float("-inf"))
                 logit_parts.append(merged_logits)
@@ -1596,6 +1607,7 @@ class DyadicBlockArchive:
             enable_cumulant_delta=self.config.enable_cumulant_delta,
             use_quantized_cold=self.config.use_quantized_cold,
             max_cold_blocks=self.config.max_cold_blocks,
+            cumulant_delta_max=self.config.cumulant_delta_max,
         )
         copy = DyadicBlockArchive(
             num_heads=self.num_heads,
@@ -1847,6 +1859,7 @@ class DyadicModelState:
             enable_cumulant_delta=self.config.enable_cumulant_delta,
             use_quantized_cold=self.config.use_quantized_cold,
             max_cold_blocks=self.config.max_cold_blocks,
+            cumulant_delta_max=self.config.cumulant_delta_max,
         )
         full_copy = {idx: layer.clone() for idx, layer in self.full_attn_layers.items()}
         linear_copy = {
@@ -2127,6 +2140,7 @@ def _stream_dyadic_tokens_into_state(
                         enable_cumulant_delta=cfg.enable_cumulant_delta,
                         use_quantized_cold=cfg.use_quantized_cold,
                         max_cold_blocks=cfg.max_cold_blocks,
+                        cumulant_delta_max=cfg.cumulant_delta_max,
                     )
                     state.full_attn_layers[idx] = DyadicBlockArchive(
                         num_heads=n_heads,
