@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Tuple
+from typing import Optional, Tuple
 
 DEFAULT_LORA_TARGETS: Tuple[str, ...] = (
     "q_proj",
@@ -61,12 +61,19 @@ class CLSV2Config:
     neocortex_dtype: str = "int8"
     use_hypernet_init: bool = True
 
-    # Attention sink & Crystallized Attention parameters
+    # Attention sink, Crystallized Attention & Dyadic Attention parameters
     pin_sink_tokens: int = 1
-    attention_mode: str = "cls_v2"  # "cls_v2" | "crystallized" | "hybrid_crystallized"
+    attention_mode: str = "cls_v2"  # "cls_v2" | "crystallized" | "hybrid_crystallized" | "dyadic"
     crystallized_frontier_tokens: int = 128
     crystallized_ward_atoms: int = 128
     crystallized_sharpness_threshold: float = 0.35
+    dyadic_sink_tokens: int = 4
+    dyadic_block_size: int = 32
+    dyadic_hot_blocks: int = 4
+    dyadic_top_k_blocks: int = 4
+    dyadic_enable_cumulant_delta: bool = True
+    dyadic_use_quantized_cold: bool = True
+    dyadic_max_cold_blocks: Optional[int] = None
 
     # Hippocampus episodic & spill boundary parameters
     tail_fraction: float = 0.20
@@ -124,9 +131,9 @@ class CLSV2Config:
             )
         if self.pin_sink_tokens < 0:
             raise ValueError(f"pin_sink_tokens must be >= 0, got {self.pin_sink_tokens}")
-        if self.attention_mode not in ("cls_v2", "crystallized", "hybrid_crystallized"):
+        if self.attention_mode not in ("cls_v2", "crystallized", "hybrid_crystallized", "dyadic"):
             raise ValueError(
-                "attention_mode must be 'cls_v2', 'crystallized', or 'hybrid_crystallized', "
+                "attention_mode must be 'cls_v2', 'crystallized', 'hybrid_crystallized', or 'dyadic', "
                 f"got {self.attention_mode!r}"
             )
         if self.crystallized_frontier_tokens < 8:
@@ -141,6 +148,26 @@ class CLSV2Config:
             raise ValueError(
                 "crystallized_sharpness_threshold must be in (0, 1), "
                 f"got {self.crystallized_sharpness_threshold}"
+            )
+        if self.dyadic_sink_tokens < 1:
+            raise ValueError(
+                f"dyadic_sink_tokens must be >= 1, got {self.dyadic_sink_tokens}"
+            )
+        if self.dyadic_block_size < 1:
+            raise ValueError(
+                f"dyadic_block_size must be >= 1, got {self.dyadic_block_size}"
+            )
+        if self.dyadic_hot_blocks < 1:
+            raise ValueError(
+                f"dyadic_hot_blocks must be >= 1, got {self.dyadic_hot_blocks}"
+            )
+        if self.dyadic_top_k_blocks < 0:
+            raise ValueError(
+                f"dyadic_top_k_blocks must be >= 0, got {self.dyadic_top_k_blocks}"
+            )
+        if self.dyadic_max_cold_blocks is not None and self.dyadic_max_cold_blocks < 0:
+            raise ValueError(
+                f"dyadic_max_cold_blocks must be None or >= 0, got {self.dyadic_max_cold_blocks}"
             )
         if self.neocortex_dtype not in ("int8", "fp8"):
             raise ValueError(

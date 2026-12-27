@@ -31,6 +31,7 @@ from .dyadic_attention import (
     DyadicAttentionConfig,
     DyadicBlockArchive,
     DyadicModelState,
+    dyadic_model_append,
     dyadic_model_prefill,
     dyadic_model_query,
 )
@@ -94,7 +95,7 @@ from .spill_boundary import (
 IntrinsicSalienceConfig = SemanticSalienceConfig
 IntrinsicSalienceProfile = TokenSalienceSignals
 
-__version__ = "1.5.1"
+__version__ = "1.6.0"
 
 __all__ = [
     "__version__",
@@ -113,6 +114,7 @@ __all__ = [
     "DyadicAttentionConfig",
     "DyadicBlockArchive",
     "DyadicModelState",
+    "dyadic_model_append",
     "dyadic_model_prefill",
     "dyadic_model_query",
     "AmbientSurprisalRouter",

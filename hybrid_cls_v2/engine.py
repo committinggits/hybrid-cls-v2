@@ -364,6 +364,7 @@ class CLSV2Session:
     query_count: int = 0
     resolved_modules: Optional[Dict[str, nn.Module]] = None
     crystallized_state: Optional[Any] = None
+    dyadic_state: Optional[Any] = None
 
     @property
     def repo_id(self) -> Optional[str]:
@@ -972,7 +973,20 @@ class CLSV2Engine:
         if self.config.fp32_router_guard:
             enforce_fp32_routers(model, strict=False)
 
-        cfg = dyadic_config if dyadic_config is not None else DyadicAttentionConfig()
+        cfg = dyadic_config
+        if cfg is None:
+            cfg_kwargs: Dict[str, Any] = {
+                "sink_tokens": self.config.dyadic_sink_tokens,
+                "block_size": self.config.dyadic_block_size,
+                "hot_blocks": self.config.dyadic_hot_blocks,
+                "top_k_blocks": self.config.dyadic_top_k_blocks,
+                "enable_cumulant_delta": self.config.dyadic_enable_cumulant_delta,
+                "use_quantized_cold": self.config.dyadic_use_quantized_cold,
+            }
+            if "max_cold_blocks" in inspect.signature(DyadicAttentionConfig).parameters:
+                cfg_kwargs["max_cold_blocks"] = self.config.dyadic_max_cold_blocks
+            cfg = DyadicAttentionConfig(**cfg_kwargs)
+
         eff_chunk_size = int(self.config.chunk_size if chunk_size is None else chunk_size)
         return dyadic_model_prefill(
             model=model,
@@ -1005,3 +1019,25 @@ class CLSV2Engine:
         )
         query_ms = (time.perf_counter() - t0) * 1000.0
         return logits, query_ms
+
+    @torch.no_grad()
+    def append_dyadic(
+        self,
+        model: nn.Module,
+        state: Any,
+        new_token_ids: torch.Tensor,
+        chunk_size: Optional[int] = None,
+    ) -> Any:
+        """Incrementally append tokens to an existing `DyadicModelState` in O(|new_tokens|) time."""
+        from .dyadic_attention import dyadic_model_append
+
+        if self.config.fp32_router_guard:
+            enforce_fp32_routers(model, strict=False)
+
+        eff_chunk_size = int(self.config.chunk_size if chunk_size is None else chunk_size)
+        return dyadic_model_append(
+            model,
+            state,
+            new_token_ids,
+            chunk_size=eff_chunk_size,
+        )

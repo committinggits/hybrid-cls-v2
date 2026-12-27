@@ -15,6 +15,7 @@ from hybrid_cls_v2.dyadic_attention import (
     DyadicBlockArchive,
     DyadicModelState,
     apply_rope_delta,
+    dyadic_model_append,
     dyadic_model_prefill,
     dyadic_model_query,
     low_freq_subspace_mask,
@@ -611,4 +612,342 @@ def test_vectorized_attend_query_matches_single_step_reference():
     archive_fp = DyadicBlockArchive(h_q, h_kv, d, config=cfg_fp)
     archive_fp.append(k_all, v_all, is_pre_rope=True)
     assert archive.exact_bytes() < 0.5 * archive_fp.exact_bytes()
+
+
+# ---------------------------------------------------------------------------
+# 10. v1.6.0: max_cold_blocks O(log L) Cap, dyadic_model_append, Binary + HMAC
+# ---------------------------------------------------------------------------
+
+
+def test_max_cold_blocks_validation():
+    with pytest.raises(ValueError, match="max_cold_blocks"):
+        DyadicAttentionConfig(max_cold_blocks=-1)
+    # 0 and positive integers are valid
+    assert DyadicAttentionConfig(max_cold_blocks=0).max_cold_blocks == 0
+    assert DyadicAttentionConfig(max_cold_blocks=4).max_cold_blocks == 4
+
+
+def test_max_cold_blocks_four_bounded_memory_and_conservation():
+    torch.manual_seed(1601)
+    cfg_cap = DyadicAttentionConfig(
+        sink_tokens=4,
+        block_size=8,
+        hot_blocks=2,
+        top_k_blocks=2,
+        enable_cumulant_delta=True,
+        use_quantized_cold=True,
+        max_cold_blocks=4,
+    )
+    cfg_uncap = DyadicAttentionConfig(
+        sink_tokens=4,
+        block_size=8,
+        hot_blocks=2,
+        top_k_blocks=2,
+        enable_cumulant_delta=True,
+        use_quantized_cold=True,
+        max_cold_blocks=None,
+    )
+    h_q, h_kv, d = 4, 2, 32
+    arch_cap = DyadicBlockArchive(h_q, h_kv, d, config=cfg_cap)
+    arch_uncap = DyadicBlockArchive(h_q, h_kv, d, config=cfg_uncap)
+
+    # Stream in stages up to L=1024 and verify memory stays strictly O(log L)
+    stage_sizes = [128, 256, 384, 256]  # total 1024 tokens (>120 cold blocks)
+    bytes_history: list[int] = []
+    for seg_len in stage_sizes:
+        k_seg = torch.randn(h_kv, seg_len, d)
+        v_seg = torch.randn(h_kv, seg_len, d)
+        arch_cap.append(k_seg, v_seg, is_pre_rope=True)
+        arch_uncap.append(k_seg, v_seg, is_pre_rope=True)
+        bytes_history.append(arch_cap.exact_bytes())
+
+        assert len(arch_cap._cold_blocks) <= 4
+        assert arch_cap.num_cold_blocks == arch_uncap.num_cold_blocks
+        assert arch_cap.s_t == arch_uncap.s_t
+
+        t_pos = arch_cap.total_tokens_seen - 1
+        q = torch.randn(2, h_q, 4, d)
+        out_vec, info = arch_cap.attend_query(q, t_pos=t_pos - 3)
+        assert torch.isfinite(out_vec).all()
+        assert info["num_cold_blocks"] == arch_cap.num_cold_blocks
+
+        # Retrieved block IDs must be valid global IDs in the retained window
+        lo = arch_cap._evicted_cold_blocks
+        hi = arch_cap.num_cold_blocks
+        for head_ret in info["retrieved_blocks"]:
+            assert len(head_ret) == 2
+            assert all(lo <= b_id < hi for b_id in head_ret)
+
+        stats = arch_cap.token_conservation_stats(info["retrieved_blocks"])
+        assert stats["exact_conservation"]
+        assert stats["dyadic_bound_satisfied"]
+        assert stats["retained_cold_blocks"] == len(arch_cap._cold_blocks) == 4
+        assert stats["evicted_cold_blocks"] == arch_cap.num_cold_blocks - 4
+        assert stats["evicted_cold_blocks"] > 0
+
+        # Vectorized path must match single-step reference to atol=1e-5
+        for b in range(2):
+            for i in range(4):
+                out_ref, _ = arch_cap._attend_single_step(q[b, :, i, :], t_pos=t_pos - 3 + i)
+                assert torch.allclose(out_vec[b, :, i, :], out_ref, atol=1e-5)
+
+    # Strict O(log L) memory: capped archive is dramatically smaller than uncapped,
+    # and growth from L=128 to L=1024 is tiny (only O(log L) dyadic nodes)
+    assert arch_cap.exact_bytes() < 0.25 * arch_uncap.exact_bytes()
+    assert bytes_history[-1] < bytes_history[0] * 1.5
+
+    # End-to-end model prefill + query with max_cold_blocks=4
+    mcfg = Qwen4HybridMiniConfig(
+        vocab_size=64,
+        hidden_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=64,
+        num_experts=2,
+        num_experts_per_tok=1,
+    )
+    model = Qwen4HybridMiniModel(mcfg).eval()
+    prefill_ids = torch.randint(0, mcfg.vocab_size, (1, 120))
+    query_ids = torch.randint(0, mcfg.vocab_size, (2, 5))
+    state = dyadic_model_prefill(model, prefill_ids, config=cfg_cap, chunk_size=32)
+    archive = next(iter(state.full_attn_layers.values()))
+    assert len(archive._cold_blocks) == 4
+    assert archive._evicted_cold_blocks > 0
+    assert archive.token_conservation_stats()["exact_conservation"]
+    logits = dyadic_model_query(model, state, query_ids)
+    assert logits.shape == (2, 5, mcfg.vocab_size)
+    assert torch.isfinite(logits).all()
+
+
+def test_max_cold_blocks_zero_pure_dyadic_stack():
+    torch.manual_seed(1602)
+    cfg_zero = DyadicAttentionConfig(
+        sink_tokens=4,
+        block_size=8,
+        hot_blocks=2,
+        top_k_blocks=3,
+        enable_cumulant_delta=True,
+        use_quantized_cold=True,
+        max_cold_blocks=0,
+    )
+    h_q, h_kv, d = 4, 2, 32
+    archive = DyadicBlockArchive(h_q, h_kv, d, config=cfg_zero)
+
+    k_all = torch.randn(h_kv, 300, d)
+    v_all = torch.randn(h_kv, 300, d)
+    archive.append(k_all, v_all, is_pre_rope=True)
+
+    assert len(archive._cold_blocks) == 0
+    assert archive.num_cold_blocks > 30
+    assert archive._evicted_cold_blocks == archive.num_cold_blocks
+    assert archive.s_t == cfg_zero.sink_tokens + archive.num_cold_blocks * cfg_zero.block_size
+
+    q = torch.randn(2, h_q, 4, d)
+    out_vec, info = archive.attend_query(q, t_pos=296)
+    assert torch.isfinite(out_vec).all()
+    assert info["retrieved_blocks"] == [[] for _ in range(h_kv)]
+    assert info["num_cold_blocks"] == archive.num_cold_blocks
+    assert info["dyadic_node_count"] == archive.num_cold_blocks.bit_count()
+
+    stats = archive.token_conservation_stats(info["retrieved_blocks"])
+    assert stats["exact_conservation"]
+    assert stats["dyadic_bound_satisfied"]
+    assert stats["retained_cold_blocks"] == 0
+    assert stats["evicted_cold_blocks"] == archive.num_cold_blocks
+
+    # Vectorized vs single-step parity when max_cold_blocks == 0
+    for b in range(2):
+        for i in range(4):
+            out_ref, _ = archive._attend_single_step(q[b, :, i, :], t_pos=296 + i)
+            assert torch.allclose(out_vec[b, :, i, :], out_ref, atol=1e-5)
+
+    # End-to-end model prefill + query with max_cold_blocks=0
+    mcfg = Qwen4HybridMiniConfig(
+        vocab_size=64,
+        hidden_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=64,
+        num_experts=2,
+        num_experts_per_tok=1,
+    )
+    model = Qwen4HybridMiniModel(mcfg).eval()
+    prefill_ids = torch.randint(0, mcfg.vocab_size, (1, 100))
+    query_ids = torch.randint(0, mcfg.vocab_size, (2, 4))
+    state = dyadic_model_prefill(model, prefill_ids, config=cfg_zero, chunk_size=32)
+    layer_arch = next(iter(state.full_attn_layers.values()))
+    assert len(layer_arch._cold_blocks) == 0
+    assert layer_arch.token_conservation_stats()["exact_conservation"]
+    logits = dyadic_model_query(model, state, query_ids)
+    assert logits.shape == (2, 4, mcfg.vocab_size)
+    assert torch.isfinite(logits).all()
+
+
+@pytest.mark.parametrize("max_cold", [None, 4, 0])
+def test_dyadic_model_append_matches_single_pass_prefill(max_cold):
+    torch.manual_seed(1603)
+    mcfg = Qwen4HybridMiniConfig(
+        vocab_size=64,
+        hidden_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=64,
+        num_experts=2,
+        num_experts_per_tok=1,
+    )
+    model = Qwen4HybridMiniModel(mcfg).eval()
+
+    dcfg = DyadicAttentionConfig(
+        sink_tokens=4,
+        block_size=8,
+        hot_blocks=2,
+        top_k_blocks=2,
+        enable_cumulant_delta=True,
+        use_quantized_cold=True,
+        max_cold_blocks=max_cold,
+    )
+    all_tokens = torch.randint(0, mcfg.vocab_size, (1, 95))
+    query_ids = torch.randint(0, mcfg.vocab_size, (2, 6))
+
+    # Single-pass reference
+    ref_state = dyadic_model_prefill(model, all_tokens, config=dcfg, chunk_size=16)
+    ref_logits = dyadic_model_query(model, ref_state, query_ids)
+
+    # Multi-split incremental append crossing hot_cap=20 and cold-block boundaries (28, 36, 44, 52, ...)
+    s0 = dyadic_model_prefill(model, all_tokens[:, :16], config=dcfg, chunk_size=16)
+    s0_tokens_before = s0.total_tokens_seen
+    s0_bytes_before = s0.exact_bytes()
+    s0_query_before = dyadic_model_query(model, s0, query_ids)
+
+    # Empty append must be a clean non-mutating no-op
+    s0_empty = dyadic_model_append(model, s0, torch.empty((1, 0), dtype=torch.long), chunk_size=16)
+    assert s0_empty is not s0
+    assert s0_empty.total_tokens_seen == s0_tokens_before
+    assert s0_empty.exact_bytes() == s0_bytes_before
+    assert torch.allclose(dyadic_model_query(model, s0_empty, query_ids), s0_query_before, atol=1e-6)
+
+    s1 = dyadic_model_append(model, s0, all_tokens[:, 16:48], chunk_size=16)
+    s2 = dyadic_model_append(model, s1, all_tokens[:, 48:], chunk_size=16)
+
+    # Original state must never be mutated
+    assert s0.total_tokens_seen == s0_tokens_before
+    assert s0.exact_bytes() == s0_bytes_before
+    assert torch.allclose(dyadic_model_query(model, s0, query_ids), s0_query_before, atol=1e-6)
+
+    # Final appended state must match single-pass prefill to atol=1e-5
+    assert s2.total_tokens_seen == ref_state.total_tokens_seen == 95
+    assert s2.exact_bytes() == ref_state.exact_bytes()
+    assert s2.last_logits is not None and ref_state.last_logits is not None
+    assert torch.allclose(s2.last_logits, ref_state.last_logits, atol=1e-5)
+
+    got_logits = dyadic_model_query(model, s2, query_ids)
+    assert torch.allclose(got_logits, ref_logits, atol=1e-5)
+
+
+def test_dyadic_archive_and_model_state_binary_serialization_and_hmac():
+    torch.manual_seed(1604)
+    mcfg = Qwen4HybridMiniConfig(
+        vocab_size=64,
+        hidden_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=64,
+        num_experts=2,
+        num_experts_per_tok=1,
+    )
+    model = Qwen4HybridMiniModel(mcfg).eval()
+    prefill_ids = torch.randint(0, mcfg.vocab_size, (1, 105))
+    query_ids = torch.randint(0, mcfg.vocab_size, (2, 5))
+
+    for use_quant, max_cold in [(True, None), (True, 4), (True, 0), (False, 3)]:
+        dcfg = DyadicAttentionConfig(
+            sink_tokens=4,
+            block_size=8,
+            hot_blocks=2,
+            top_k_blocks=2,
+            enable_cumulant_delta=True,
+            use_quantized_cold=use_quant,
+            max_cold_blocks=max_cold,
+        )
+        state = dyadic_model_prefill(model, prefill_ids, config=dcfg, chunk_size=32)
+        ref_logits = dyadic_model_query(model, state, query_ids)
+
+        # 1. Direct DyadicBlockArchive DYBA round-trip
+        layer_idx, archive = next(iter(state.full_attn_layers.items()))
+        arch_blob = archive.to_bytes()
+        assert arch_blob[:4] == b"DYBA"
+        arch_rt = DyadicBlockArchive.from_bytes(arch_blob)
+        assert arch_rt.exact_bytes() == archive.exact_bytes()
+        assert arch_rt.total_tokens_seen == archive.total_tokens_seen
+        assert arch_rt.num_cold_blocks == archive.num_cold_blocks
+        assert arch_rt._evicted_cold_blocks == archive._evicted_cold_blocks
+        assert arch_rt.config == archive.config
+        q_probe = torch.randn(2, archive.num_heads, 3, archive.head_dim)
+        out_orig, _ = archive.attend_query(q_probe, t_pos=archive.total_tokens_seen - 1)
+        out_rt, _ = arch_rt.attend_query(q_probe, t_pos=arch_rt.total_tokens_seen - 1)
+        assert torch.allclose(out_orig, out_rt, atol=1e-6)
+
+        # 2. Unsigned DyadicModelState DYMS round-trip
+        raw_blob = state.to_bytes()
+        assert raw_blob[:4] == b"DYMS"
+        rt_unsigned = DyadicModelState.from_bytes(raw_blob)
+        assert rt_unsigned.config == state.config
+        assert rt_unsigned.total_tokens_seen == state.total_tokens_seen
+        assert rt_unsigned.exact_bytes() == state.exact_bytes()
+        assert rt_unsigned.last_logits is not None and state.last_logits is not None
+        assert torch.equal(rt_unsigned.last_logits, state.last_logits)
+        assert torch.allclose(dyadic_model_query(model, rt_unsigned, query_ids), ref_logits, atol=1e-6)
+
+        # 3. Signed DyadicModelState DYMA HMAC-SHA256 round-trip
+        key = b"super-secret-dyadic-hmac-key-32b"
+        repo_id = "org/hybrid-cls-v2-dyadic-repo"
+        signed_blob = state.to_bytes(hmac_key=key, repo_id=repo_id)
+        assert signed_blob[:4] == b"DYMA"
+        rt_signed = DyadicModelState.from_bytes(
+            signed_blob, hmac_key=key, expected_repo_id=repo_id
+        )
+        assert rt_signed.config == state.config
+        assert rt_signed.total_tokens_seen == state.total_tokens_seen
+        assert rt_signed.exact_bytes() == state.exact_bytes()
+        assert rt_signed.last_logits is not None and state.last_logits is not None
+        assert torch.equal(rt_signed.last_logits, state.last_logits)
+        assert torch.allclose(dyadic_model_query(model, rt_signed, query_ids), ref_logits, atol=1e-6)
+
+    # 4. Fail-closed checks on signed DYMA envelope
+    key = b"super-secret-dyadic-hmac-key-32b"
+    repo_id = "org/hybrid-cls-v2-dyadic-repo"
+    state = dyadic_model_prefill(
+        model,
+        prefill_ids,
+        config=DyadicAttentionConfig(sink_tokens=4, block_size=8, hot_blocks=2, top_k_blocks=2, max_cold_blocks=4),
+        chunk_size=32,
+    )
+    signed_blob = state.to_bytes(hmac_key=key, repo_id=repo_id)
+
+    # Missing key
+    with pytest.raises(ValueError, match="hmac_key"):
+        DyadicModelState.from_bytes(signed_blob)
+
+    # Empty key
+    with pytest.raises(ValueError, match="hmac_key"):
+        DyadicModelState.from_bytes(signed_blob, hmac_key=b"")
+
+    # Wrong key
+    with pytest.raises(ValueError, match="HMAC-SHA256"):
+        DyadicModelState.from_bytes(signed_blob, hmac_key=b"wrong-key")
+
+    # Tampered payload byte
+    tampered = bytearray(signed_blob)
+    tampered[-1] ^= 0x01
+    with pytest.raises(ValueError, match="HMAC-SHA256"):
+        DyadicModelState.from_bytes(bytes(tampered), hmac_key=key, expected_repo_id=repo_id)
+
+    # Wrong expected_repo_id
+    with pytest.raises(ValueError, match="Repository ID mismatch"):
+        DyadicModelState.from_bytes(signed_blob, hmac_key=key, expected_repo_id="org/other-repo")
+
 
