@@ -561,3 +561,54 @@ def test_dyadic_model_hf_style_backbone_wrapper():
     q_wrap = dyadic_model_query(wrapped, s_wrap, query)
 
     assert torch.allclose(q_direct, q_wrap, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 9. v1.5.1: Vectorized Batched Attention Parity & 3-Bit Cold Packing
+# ---------------------------------------------------------------------------
+
+
+def test_vectorized_attend_query_matches_single_step_reference():
+    torch.manual_seed(314)
+    cfg = DyadicAttentionConfig(
+        sink_tokens=4,
+        block_size=8,
+        hot_blocks=2,
+        top_k_blocks=2,
+        enable_cumulant_delta=True,
+        use_quantized_cold=True,
+    )
+    h_q, h_kv, d = 4, 2, 32
+    archive = DyadicBlockArchive(h_q, h_kv, d, config=cfg)
+
+    # Stream 100 tokens -> 10 cold blocks + dyadic carry-chain + hot window
+    k_all = torch.randn(h_kv, 100, d)
+    v_all = torch.randn(h_kv, 100, d)
+    archive.append(k_all, v_all, is_pre_rope=True)
+    assert archive.num_cold_blocks >= 8
+
+    # Query a batch B=2, T_q=6 starting at t_pos=94 (inside the hot window, testing causal mask + cold retrieval)
+    q_4d = torch.randn(2, h_q, 6, d)
+    out_vec, _ = archive.attend_query(q_4d, t_pos=94)
+
+    for b in range(2):
+        for i in range(6):
+            out_ref_bi, _ = archive._attend_single_step(q_4d[b, :, i, :], t_pos=94 + i)
+            assert torch.allclose(out_vec[b, :, i, :], out_ref_bi, atol=1e-5), (
+                f"Vectorized vs single-step mismatch at b={b}, step={i}: "
+                f"max_err={(out_vec[b, :, i, :] - out_ref_bi).abs().max().item()}"
+            )
+
+    # Verify 3-bit packed cold storage is strictly smaller than half of FP32 storage
+    cfg_fp = DyadicAttentionConfig(
+        sink_tokens=4,
+        block_size=8,
+        hot_blocks=2,
+        top_k_blocks=2,
+        enable_cumulant_delta=True,
+        use_quantized_cold=False,
+    )
+    archive_fp = DyadicBlockArchive(h_q, h_kv, d, config=cfg_fp)
+    archive_fp.append(k_all, v_all, is_pre_rope=True)
+    assert archive.exact_bytes() < 0.5 * archive_fp.exact_bytes()
+

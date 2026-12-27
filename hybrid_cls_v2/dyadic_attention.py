@@ -183,14 +183,22 @@ def _deduplicated_tensor_bytes(tensors: Iterable[Optional[torch.Tensor]]) -> int
 
 @dataclass
 class _QuantizedTensor:
-    """Compact uint8 + fp32-scale representation of `uniform_quantize(x, bits)`."""
+    """Compact bit-packed representation of `uniform_quantize(x, bits)`.
 
-    codes: torch.Tensor   # uint8, shape [...]
-    x_min: torch.Tensor   # float32, shape [..., 1]
-    delta: torch.Tensor   # float32, shape [..., 1] (0 where span == 0)
+    For `bits == 3`, packs 8x 3-bit codes into 3 `uint8` bytes (24 bits) and stores
+    per-vector `(x_min, delta)` in `float16` (falling back to `float32` if values
+    exceed fp16 range), cutting cold-block physical storage by ~2.5x vs unpacked uint8.
+    """
+
+    codes: torch.Tensor        # packed uint8 (3-bit) or unpacked uint8
+    x_min: torch.Tensor        # float16/float32, shape [..., 1]
+    delta: torch.Tensor        # float16/float32, shape [..., 1] (0 where span == 0)
+    orig_shape: Tuple[int, ...]
+    bits: int
 
     @classmethod
     def quantize(cls, x: torch.Tensor, bits: int) -> "_QuantizedTensor":
+        orig_shape = tuple(int(s) for s in x.shape)
         x_f = x.float()
         x_min = x_f.amin(dim=-1, keepdim=True)
         x_max = x_f.amax(dim=-1, keepdim=True)
@@ -198,12 +206,67 @@ class _QuantizedTensor:
         levels = float((1 << bits) - 1)
         safe_delta = torch.where(span > 0.0, span / levels, torch.ones_like(span))
         q_idx = torch.floor((x_f - x_min) / safe_delta + 0.5).clamp(0.0, levels)
-        codes = torch.where(span > 0.0, q_idx, torch.zeros_like(q_idx)).to(torch.uint8)
+        raw_codes = torch.where(span > 0.0, q_idx, torch.zeros_like(q_idx)).to(torch.uint8)
         delta = torch.where(span > 0.0, span / levels, torch.zeros_like(span))
-        return cls(codes=codes.contiguous(), x_min=x_min.contiguous(), delta=delta.contiguous())
+
+        if bits == 3 and raw_codes.numel() > 0:
+            flat = raw_codes.reshape(-1)
+            n = int(flat.numel())
+            pad = (-n) % 8
+            if pad:
+                flat = F.pad(flat, (0, pad))
+            g = flat.view(-1, 8).to(torch.int32)
+            # Pack 8x 3-bit values [c0..c7] into 24 bits -> 3 uint8 bytes
+            packed24 = (
+                g[:, 0]
+                | (g[:, 1] << 3)
+                | (g[:, 2] << 6)
+                | (g[:, 3] << 9)
+                | (g[:, 4] << 12)
+                | (g[:, 5] << 15)
+                | (g[:, 6] << 18)
+                | (g[:, 7] << 21)
+            )
+            b0 = (packed24 & 0xFF).to(torch.uint8)
+            b1 = ((packed24 >> 8) & 0xFF).to(torch.uint8)
+            b2 = ((packed24 >> 16) & 0xFF).to(torch.uint8)
+            codes = torch.stack([b0, b1, b2], dim=-1).reshape(-1).contiguous()
+        else:
+            codes = raw_codes.contiguous()
+
+        # Store scales in float16 when safely representable
+        max_abs = float(torch.maximum(x_min.abs().max(), delta.abs().max()).item()) if x_min.numel() > 0 else 0.0
+        if x.dtype != torch.float64 and max_abs < 60000.0:
+            x_min_s = x_min.to(torch.float16).contiguous()
+            delta_s = delta.to(torch.float16).contiguous()
+        else:
+            x_min_s = x_min.contiguous()
+            delta_s = delta.contiguous()
+
+        return cls(
+            codes=codes,
+            x_min=x_min_s,
+            delta=delta_s,
+            orig_shape=orig_shape,
+            bits=int(bits),
+        )
 
     def dequantize(self, dtype: torch.dtype) -> torch.Tensor:
-        out = self.delta * self.codes.float() + self.x_min
+        numel = 1
+        for s in self.orig_shape:
+            numel *= s
+        if numel == 0:
+            return torch.empty(self.orig_shape, dtype=dtype, device=self.codes.device)
+        if self.bits == 3:
+            triples = self.codes.view(-1, 3).to(torch.int32)
+            packed24 = triples[:, 0] | (triples[:, 1] << 8) | (triples[:, 2] << 16)
+            unpacked = torch.stack(
+                [(packed24 >> (3 * k)) & 0x7 for k in range(8)], dim=-1
+            ).reshape(-1)[:numel]
+            c_f = unpacked.view(*self.orig_shape).float()
+        else:
+            c_f = self.codes.view(*self.orig_shape).float()
+        out = self.delta.float() * c_f + self.x_min.float()
         return out.to(dtype=dtype)
 
     def tensors(self) -> Tuple[torch.Tensor, ...]:
@@ -356,6 +419,20 @@ class DyadicBlockArchive:
         # Cold completed blocks C_t and dyadic carry-chain M_t
         self._cold_blocks: List[ColdBlockEntry] = []
         self._dyadic_stack: List[DyadicNode] = []
+        self._cache_version: int = -1
+        self._routing_keys_cache: Optional[torch.Tensor] = None
+        self._cold_mu_m: Optional[torch.Tensor] = None
+        self._cold_mu_sp: Optional[torch.Tensor] = None
+        self._cold_mu_sk: Optional[torch.Tensor] = None
+        self._cold_mu_sv: Optional[torch.Tensor] = None
+        self._cold_mu_sk2: Optional[torch.Tensor] = None
+        self._dyadic_start: Optional[torch.Tensor] = None
+        self._dyadic_end: Optional[torch.Tensor] = None
+        self._dyadic_m: Optional[torch.Tensor] = None
+        self._dyadic_sp: Optional[torch.Tensor] = None
+        self._dyadic_sk: Optional[torch.Tensor] = None
+        self._dyadic_sv: Optional[torch.Tensor] = None
+        self._dyadic_sk2: Optional[torch.Tensor] = None
 
         self.total_tokens_seen: int = 0
 
@@ -768,6 +845,326 @@ class DyadicBlockArchive:
         }
         return out_heads, info
 
+    def _sync_caches(self) -> None:
+        """Lazily build stacked routing & dyadic tensors whenever cold blocks change."""
+        num_cold = len(self._cold_blocks)
+        if self._cache_version == num_cold:
+            return
+        self._cache_version = num_cold
+        if num_cold == 0:
+            self._routing_keys_cache = None
+            self._cold_mu_m = None
+            self._cold_mu_sp = None
+            self._cold_mu_sk = None
+            self._cold_mu_sv = None
+            self._cold_mu_sk2 = None
+            self._dyadic_start = None
+            self._dyadic_end = None
+            self._dyadic_m = None
+            self._dyadic_sp = None
+            self._dyadic_sk = None
+            self._dyadic_sv = None
+            self._dyadic_sk2 = None
+            return
+
+        self._routing_keys_cache = torch.stack(
+            [blk.routing_key for blk in self._cold_blocks], dim=1
+        ).contiguous()  # [H_kv, M, D]
+        self._cold_mu_m = torch.tensor(
+            [float(blk.mu.m) for blk in self._cold_blocks], device=self.device, dtype=torch.float32
+        )  # [M]
+        self._cold_mu_sp = torch.tensor(
+            [float(blk.mu.s_p) for blk in self._cold_blocks], device=self.device, dtype=torch.float32
+        )  # [M]
+        self._cold_mu_sk = torch.stack(
+            [blk.mu.s_k for blk in self._cold_blocks], dim=0
+        ).contiguous()  # [M, H_kv, D]
+        self._cold_mu_sv = torch.stack(
+            [blk.mu.s_v for blk in self._cold_blocks], dim=0
+        ).contiguous()  # [M, H_kv, D]
+        self._cold_mu_sk2 = torch.stack(
+            [blk.mu.s_k2 for blk in self._cold_blocks], dim=0
+        ).contiguous()  # [M, H_kv, D]
+
+        if self._dyadic_stack:
+            self._dyadic_start = torch.tensor(
+                [n.start_block for n in self._dyadic_stack], device=self.device, dtype=torch.long
+            )
+            self._dyadic_end = torch.tensor(
+                [n.end_block for n in self._dyadic_stack], device=self.device, dtype=torch.long
+            )
+            self._dyadic_m = torch.tensor(
+                [float(n.mu.m) for n in self._dyadic_stack], device=self.device, dtype=torch.float32
+            )
+            self._dyadic_sp = torch.tensor(
+                [float(n.mu.s_p) for n in self._dyadic_stack], device=self.device, dtype=torch.float32
+            )
+            self._dyadic_sk = torch.stack(
+                [n.mu.s_k for n in self._dyadic_stack], dim=0
+            ).contiguous()  # [D_n, H_kv, D]
+            self._dyadic_sv = torch.stack(
+                [n.mu.s_v for n in self._dyadic_stack], dim=0
+            ).contiguous()
+            self._dyadic_sk2 = torch.stack(
+                [n.mu.s_k2 for n in self._dyadic_stack], dim=0
+            ).contiguous()
+        else:
+            self._dyadic_start = None
+            self._dyadic_end = None
+            self._dyadic_m = None
+            self._dyadic_sp = None
+            self._dyadic_sk = None
+            self._dyadic_sv = None
+            self._dyadic_sk2 = None
+
+    def _attend_batched_core(
+        self,
+        q_dev: torch.Tensor,  # [B_b, H_q, T_q, D] pre-RoPE
+        t_pos_start: int,
+        extra_k: Optional[torch.Tensor] = None,  # [B_b, H_kv, N_e, D] pre-RoPE
+        extra_v: Optional[torch.Tensor] = None,  # [B_b, H_kv, N_e, D]
+        extra_start_pos: Optional[int] = None,
+        return_info: bool = True,
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        """100% vectorized batched attention across `[B_b, H_kv, n_rep, T_q]` with zero Python token loops."""
+        bsz, h_q, t_q, d = q_dev.shape
+        h_kv = self.num_kv_heads
+        n_rep = self.n_rep
+        S = self.config.sink_tokens
+        B = self.config.block_size
+        W_B = self.config.hot_blocks
+        k_cfg = self.config.top_k_blocks
+        theta = self.config.rope_theta
+        scale = 1.0 / math.sqrt(float(d))
+        inv_2d = 1.0 / (2.0 * float(d))
+
+        s_t = self.s_t
+        num_cold = len(self._cold_blocks)
+        k_top = min(k_cfg, num_cold)
+        sink_len = int(self._sink_k.shape[1])
+        hot_len = int(self._hot_k.shape[1])
+        extra_len = int(extra_k.shape[2]) if (extra_k is not None and extra_v is not None and extra_start_pos is not None) else 0
+
+        if sink_len == 0 and hot_len == 0 and num_cold == 0 and extra_len == 0:
+            info = {
+                "t_pos": t_pos_start + max(0, t_q - 1),
+                "s_t": s_t,
+                "num_cold_blocks": 0,
+                "retrieved_blocks": [[] for _ in range(h_kv)],
+                "dyadic_node_count": 0,
+                "remaining_dyadic_nodes_per_head": [0 for _ in range(h_kv)],
+                "max_virtual_pos": 0,
+                "virtual_pos_bound": S + (k_cfg + W_B) * B,
+            }
+            return torch.zeros_like(q_dev), info
+
+        t_positions = torch.arange(t_pos_start, t_pos_start + t_q, device=self.device, dtype=torch.float32)  # [T_q]
+        q_vpos = torch.where(
+            t_positions < float(S),
+            t_positions,
+            float(S + k_top * B) + (t_positions - float(s_t)),
+        )  # [T_q]
+
+        q_f = q_dev.float()
+        q_rot = apply_rope_delta(q_f, q_vpos, theta=theta).view(bsz, h_kv, n_rep, t_q, d)
+        q_grouped = q_f.view(bsz, h_kv, n_rep, t_q, d)
+
+        # 1. Shared exact term: [sink | hot | extra_q]
+        k_sh_parts: List[torch.Tensor] = []
+        v_sh_parts: List[torch.Tensor] = []
+        orig_pos_parts: List[torch.Tensor] = []
+        vpos_parts: List[torch.Tensor] = []
+
+        if sink_len > 0:
+            k_sh_parts.append(self._sink_k.unsqueeze(0).expand(bsz, -1, -1, -1))
+            v_sh_parts.append(self._sink_v.unsqueeze(0).expand(bsz, -1, -1, -1))
+            p_s = torch.arange(0, sink_len, device=self.device, dtype=torch.float32)
+            orig_pos_parts.append(p_s)
+            vpos_parts.append(p_s)
+
+        if hot_len > 0:
+            k_sh_parts.append(self._hot_k.unsqueeze(0).expand(bsz, -1, -1, -1))
+            v_sh_parts.append(self._hot_v.unsqueeze(0).expand(bsz, -1, -1, -1))
+            orig_pos_parts.append(torch.arange(s_t, s_t + hot_len, device=self.device, dtype=torch.float32))
+            hot_vstart = S + k_top * B
+            vpos_parts.append(torch.arange(hot_vstart, hot_vstart + hot_len, device=self.device, dtype=torch.float32))
+
+        if extra_len > 0 and extra_k is not None and extra_v is not None and extra_start_pos is not None:
+            k_sh_parts.append(extra_k)
+            v_sh_parts.append(extra_v)
+            orig_pos_parts.append(
+                torch.arange(extra_start_pos, extra_start_pos + extra_len, device=self.device, dtype=torch.float32)
+            )
+            if extra_start_pos < S:
+                ex_vstart = extra_start_pos
+            else:
+                ex_vstart = S + k_top * B + (extra_start_pos - s_t)
+            vpos_parts.append(
+                torch.arange(ex_vstart, ex_vstart + extra_len, device=self.device, dtype=torch.float32)
+            )
+
+        logit_parts: List[torch.Tensor] = []
+        n_sh = 0
+        v_sh: Optional[torch.Tensor] = None
+        if k_sh_parts:
+            k_sh = torch.cat(k_sh_parts, dim=2)  # [B_b, H_kv, N_sh, D]
+            v_sh = torch.cat(v_sh_parts, dim=2).float()
+            orig_pos_sh = torch.cat(orig_pos_parts, dim=0)  # [N_sh]
+            vpos_sh = torch.cat(vpos_parts, dim=0)          # [N_sh]
+            n_sh = int(k_sh.shape[2])
+
+            k_sh_rot = apply_rope_delta(k_sh.float(), vpos_sh, theta=theta)  # [B_b, H_kv, N_sh, D]
+            sh_logits = torch.einsum("bhgtd,bhnd->bhgtn", q_rot, k_sh_rot) * scale  # [B_b, H_kv, n_rep, T_q, N_sh]
+            causal_mask = orig_pos_sh.view(1, 1, 1, 1, n_sh) > t_positions.view(1, 1, 1, t_q, 1)
+            sh_logits = sh_logits.masked_fill(causal_mask, float("-inf"))
+            logit_parts.append(sh_logits)
+
+        # 2. Retrieved cold blocks U_t + Dyadic carry-chain subtraction M_t (-) U_t
+        n_ret = 0
+        v_ret: Optional[torch.Tensor] = None
+        n_merged = 0
+        v_bar: Optional[torch.Tensor] = None
+        top_idx: Optional[torch.Tensor] = None
+        m_rem: Optional[torch.Tensor] = None
+
+        if num_cold > 0:
+            self._sync_caches()
+            assert self._routing_keys_cache is not None
+            h_idx = torch.arange(h_kv, device=self.device).view(1, h_kv, 1, 1)
+
+            if k_top > 0:
+                # Batched GQA-aware routing: [B_b, H_kv, T_q, M]
+                r_scores = torch.einsum("bhgtd,hmd->bhgtm", q_grouped, self._routing_keys_cache).amax(dim=2)
+                top_raw = torch.topk(r_scores, k=k_top, dim=-1, largest=True, sorted=False).indices
+                top_idx = torch.sort(top_raw, dim=-1).values  # [B_b, H_kv, T_q, k_top]
+
+                # Dequantize ONLY unique selected cold blocks!
+                uniq_ids, inv_idx = torch.unique(top_idx, return_inverse=True)
+                uniq_k_list: List[torch.Tensor] = []
+                uniq_v_list: List[torch.Tensor] = []
+                for bid in uniq_ids.tolist():
+                    kb, vb = self._cold_blocks[int(bid)].get_kv(self.dtype)
+                    uniq_k_list.append(kb)
+                    uniq_v_list.append(vb)
+                uniq_k = torch.stack(uniq_k_list, dim=0)  # [U, H_kv, B, D]
+                uniq_v = torch.stack(uniq_v_list, dim=0)  # [U, H_kv, B, D]
+
+                k_ret = uniq_k[inv_idx, h_idx].reshape(bsz, h_kv, t_q, k_top * B, d)
+                v_ret = uniq_v[inv_idx, h_idx].reshape(bsz, h_kv, t_q, k_top * B, d).float()
+                n_ret = k_top * B
+
+                p_ret = torch.arange(S, S + n_ret, device=self.device, dtype=torch.float32)  # [k_top * B]
+                k_ret_rot = apply_rope_delta(k_ret.float(), p_ret, theta=theta)
+                ret_logits = torch.einsum("bhgtd,bhtnd->bhgtn", q_rot, k_ret_rot) * scale
+                logit_parts.append(ret_logits)
+
+            if self._dyadic_stack:
+                assert (
+                    self._dyadic_start is not None
+                    and self._dyadic_end is not None
+                    and self._dyadic_m is not None
+                    and self._dyadic_sp is not None
+                    and self._dyadic_sk is not None
+                    and self._dyadic_sv is not None
+                    and self._dyadic_sk2 is not None
+                )
+                d_n = len(self._dyadic_stack)
+                n_merged = d_n
+
+                m_base = self._dyadic_m.view(1, 1, 1, d_n).expand(bsz, h_kv, t_q, d_n)
+                sp_base = self._dyadic_sp.view(1, 1, 1, d_n).expand(bsz, h_kv, t_q, d_n)
+                sk_base = self._dyadic_sk.transpose(0, 1).view(1, h_kv, 1, d_n, d).expand(bsz, h_kv, t_q, d_n, d)
+                sv_base = self._dyadic_sv.transpose(0, 1).view(1, h_kv, 1, d_n, d).expand(bsz, h_kv, t_q, d_n, d)
+                sk2_base = self._dyadic_sk2.transpose(0, 1).view(1, h_kv, 1, d_n, d).expand(bsz, h_kv, t_q, d_n, d)
+
+                if k_top > 0 and top_idx is not None:
+                    assert (
+                        self._cold_mu_m is not None
+                        and self._cold_mu_sp is not None
+                        and self._cold_mu_sk is not None
+                        and self._cold_mu_sv is not None
+                        and self._cold_mu_sk2 is not None
+                    )
+                    in_node = (
+                        (top_idx.unsqueeze(-2) >= self._dyadic_start.view(1, 1, 1, d_n, 1))
+                        & (top_idx.unsqueeze(-2) < self._dyadic_end.view(1, 1, 1, d_n, 1))
+                    ).float()  # [B_b, H_kv, T_q, D_n, k_top]
+
+                    ret_m = self._cold_mu_m[top_idx]
+                    ret_sp = self._cold_mu_sp[top_idx]
+                    ret_sk = self._cold_mu_sk[top_idx, h_idx]
+                    ret_sv = self._cold_mu_sv[top_idx, h_idx]
+                    ret_sk2 = self._cold_mu_sk2[top_idx, h_idx]
+
+                    m_rem = m_base - torch.einsum("bhtdk,bhtk->bhtd", in_node, ret_m)
+                    sp_rem = sp_base - torch.einsum("bhtdk,bhtk->bhtd", in_node, ret_sp)
+                    sk_rem = sk_base - torch.einsum("bhtdk,bhtkc->bhtdc", in_node, ret_sk)
+                    sv_rem = sv_base - torch.einsum("bhtdk,bhtkc->bhtdc", in_node, ret_sv)
+                    sk2_rem = sk2_base - torch.einsum("bhtdk,bhtkc->bhtdc", in_node, ret_sk2)
+                else:
+                    m_rem, sp_rem, sk_rem, sv_rem, sk2_rem = m_base, sp_base, sk_base, sv_base, sk2_base
+
+                inv_m = 1.0 / m_rem.clamp(min=1.0)
+                k_bar = sk_rem * inv_m.unsqueeze(-1)
+                v_bar = sv_rem * inv_m.unsqueeze(-1)
+                p_bar = sp_rem * inv_m
+                var_k = (sk2_rem * inv_m.unsqueeze(-1) - k_bar * k_bar).clamp(min=0.0)
+
+                delta_pos = t_positions.view(1, 1, t_q, 1) - p_bar  # [B_b, H_kv, T_q, D_n]
+                q_exp = q_grouped.unsqueeze(4).expand(bsz, h_kv, n_rep, t_q, d_n, d)
+                q_tilde = apply_rope_delta(q_exp, delta_pos.unsqueeze(2), theta=theta)
+
+                merged_logits = (q_tilde * k_bar.unsqueeze(2)).sum(dim=-1) * scale
+                merged_logits = merged_logits + torch.log(m_rem.clamp(min=1.0)).unsqueeze(2)
+                if self.config.enable_cumulant_delta:
+                    delta_b = ((q_tilde * q_tilde) * var_k.unsqueeze(2)).sum(dim=-1) * inv_2d
+                    merged_logits = merged_logits + delta_b
+                merged_logits = merged_logits.masked_fill((m_rem <= 0.5).unsqueeze(2), float("-inf"))
+                logit_parts.append(merged_logits)
+
+        # 3. Single numerically stable softmax combining all terms
+        all_logits = torch.cat(logit_parts, dim=-1)  # [B_b, H_kv, n_rep, T_q, N_tot]
+        attn_w = F.softmax(all_logits, dim=-1)
+        attn_w = torch.nan_to_num(attn_w, nan=0.0)
+
+        out_g = torch.zeros((bsz, h_kv, n_rep, t_q, d), device=self.device, dtype=torch.float32)
+        cursor = 0
+        if n_sh > 0 and v_sh is not None:
+            w_sh = attn_w[..., cursor : cursor + n_sh]
+            out_g = out_g + torch.einsum("bhgtn,bhnd->bhgtd", w_sh, v_sh)
+            cursor += n_sh
+        if n_ret > 0 and v_ret is not None:
+            w_ret = attn_w[..., cursor : cursor + n_ret]
+            out_g = out_g + torch.einsum("bhgtn,bhtnd->bhgtd", w_ret, v_ret)
+            cursor += n_ret
+        if n_merged > 0 and v_bar is not None:
+            w_m = attn_w[..., cursor : cursor + n_merged]
+            out_g = out_g + torch.einsum("bhgtd,bhtdc->bhgtc", w_m, v_bar)
+
+        out = out_g.reshape(bsz, h_q, t_q, d).to(dtype=q_dev.dtype)
+
+        info: Dict[str, Any] = {}
+        if return_info:
+            if top_idx is not None:
+                ret_last = [top_idx[-1, h, -1].tolist() for h in range(h_kv)]
+            else:
+                ret_last = [[] for _ in range(h_kv)]
+            if m_rem is not None:
+                rem_nodes = [int((m_rem[-1, h, -1] > 0.5).sum().item()) for h in range(h_kv)]
+            else:
+                rem_nodes = [0 for _ in range(h_kv)]
+            info = {
+                "t_pos": t_pos_start + t_q - 1,
+                "s_t": s_t,
+                "num_cold_blocks": num_cold,
+                "retrieved_blocks": ret_last,
+                "dyadic_node_count": len(self._dyadic_stack),
+                "remaining_dyadic_nodes_per_head": rem_nodes,
+                "max_virtual_pos": int(q_vpos.max().item()) if t_q > 0 else 0,
+                "virtual_pos_bound": S + (k_cfg + W_B) * B,
+            }
+        return out, info
+
     @torch.no_grad()
     def attend_query(
         self,
@@ -784,14 +1181,9 @@ class DyadicBlockArchive:
                 raise ValueError(
                     f"Expected q_raw shape [B, {self.num_heads}, {self.head_dim}], got {tuple(q_raw.shape)}"
                 )
-            q_dev = q_raw.to(device=self.device)
-            outs: List[torch.Tensor] = []
-            last_info: Dict[str, Any] = {}
-            for b_idx in range(bsz):
-                out_b, info_b = self._attend_single_step(q_dev[b_idx], t_pos=int(t_pos))
-                outs.append(out_b)
-                last_info = info_b
-            return torch.stack(outs, dim=0).to(device=q_raw.device, dtype=q_raw.dtype), last_info
+            q_dev = q_raw.to(device=self.device).unsqueeze(2)  # [B, H_q, 1, D]
+            out_4d, info = self._attend_batched_core(q_dev, t_pos_start=int(t_pos), return_info=True)
+            return out_4d.squeeze(2).to(device=q_raw.device, dtype=q_raw.dtype), info
 
         if q_raw.ndim == 4:
             bsz, h_q, t_q, d = q_raw.shape
@@ -800,17 +1192,8 @@ class DyadicBlockArchive:
                     f"Expected q_raw shape [B, {self.num_heads}, T_q, {self.head_dim}], got {tuple(q_raw.shape)}"
                 )
             q_dev = q_raw.to(device=self.device)
-            step_outs: List[torch.Tensor] = []
-            last_info = {}
-            for i in range(t_q):
-                outs_i: List[torch.Tensor] = []
-                for b_idx in range(bsz):
-                    out_b, info_b = self._attend_single_step(q_dev[b_idx, :, i, :], t_pos=int(t_pos) + i)
-                    outs_i.append(out_b)
-                    last_info = info_b
-                step_outs.append(torch.stack(outs_i, dim=0))
-            out = torch.stack(step_outs, dim=2).to(device=q_raw.device, dtype=q_raw.dtype)
-            return out, last_info
+            out_4d, info = self._attend_batched_core(q_dev, t_pos_start=int(t_pos), return_info=True)
+            return out_4d.to(device=q_raw.device, dtype=q_raw.dtype), info
 
         raise ValueError(
             f"Expected q_raw of shape [B, H_q, D] or [B, H_q, T_q, D], got {tuple(q_raw.shape)}"
@@ -861,18 +1244,15 @@ class DyadicBlockArchive:
             out = F.scaled_dot_product_attention(q_rot, k_rot, v_all, attn_mask=mask)
             return out.to(device=q_raw.device, dtype=q_raw.dtype)
 
-        # General non-mutating path with cold blocks / dyadic carry-chain
-        out = torch.empty_like(q_dev)
-        for b_idx in range(bsz):
-            for i in range(q_len):
-                out_step, _ = self._attend_single_step(
-                    q_dev[b_idx, :, i, :],
-                    t_pos=start_pos + i,
-                    extra_k=k_dev[b_idx, :, : i + 1, :],
-                    extra_v=v_dev[b_idx, :, : i + 1, :],
-                    extra_start_pos=start_pos,
-                )
-                out[b_idx, :, i, :] = out_step
+        # Vectorized general non-mutating path with cold blocks / dyadic carry-chain
+        out, _ = self._attend_batched_core(
+            q_dev,
+            t_pos_start=int(start_pos),
+            extra_k=k_dev,
+            extra_v=v_dev,
+            extra_start_pos=int(start_pos),
+            return_info=False,
+        )
         return out.to(device=q_raw.device, dtype=q_raw.dtype)
 
     def exact_bytes(self) -> int:
@@ -1076,13 +1456,33 @@ def dyadic_model_prefill(
                     )
                     archive.append(k_raw, v, is_pre_rope=True)
                 else:
-                    # Exact step-by-step streaming with dyadic merges and block retrieval
-                    step_outs: List[torch.Tensor] = []
-                    for i in range(c_len):
-                        archive.append(k_raw[:, :, i : i + 1, :], v[:, :, i : i + 1, :], is_pre_rope=True)
-                        out_i, _ = archive.attend_query(q_raw[:, :, i, :], t_pos=pos_offset + i)
-                        step_outs.append(out_i)
-                    attn_heads = torch.stack(step_outs, dim=2)
+                    # Exact block-aligned vectorized streaming: b_t, s_t, _cold_blocks, and
+                    # _dyadic_stack are invariant within each cold-block boundary interval, so
+                    # appending the sub-range once and attending with causal masking is
+                    # mathematically identical to token-by-token streaming.
+                    S_cfg = cfg.sink_tokens
+                    B_cfg = cfg.block_size
+                    sub_outs: List[torch.Tensor] = []
+                    i0 = 0
+                    while i0 < c_len:
+                        pos = pos_offset + i0
+                        if pos < hot_cap:
+                            next_boundary = hot_cap
+                        else:
+                            next_boundary = S_cfg + ((pos - S_cfg) // B_cfg + 1) * B_cfg
+                        i1 = min(c_len, next_boundary - pos_offset)
+                        archive.append(
+                            k_raw[:, :, i0:i1, :],
+                            v[:, :, i0:i1, :],
+                            is_pre_rope=True,
+                        )
+                        out_sub, _ = archive.attend_query(
+                            q_raw[:, :, i0:i1, :],
+                            t_pos=pos,
+                        )
+                        sub_outs.append(out_sub)
+                        i0 = i1
+                    attn_heads = torch.cat(sub_outs, dim=2) if len(sub_outs) > 1 else sub_outs[0]
 
                 attn_flat = attn_heads.transpose(1, 2).contiguous().view(bsz, seq_len, n_heads * head_dim)
                 attn_out = attn.o_proj(attn_flat)

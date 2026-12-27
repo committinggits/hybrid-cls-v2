@@ -691,7 +691,7 @@ def test_engine_prefill_and_query_crystallized() -> None:
         assert p.grad is None, f"Unexpected gradient on parameter {name}"
 
     # Verify top-level package exports and version bump
-    assert hybrid_cls_v2.__version__ == "1.5.0"
+    assert hybrid_cls_v2.__version__ == "1.5.1"
     for sym in (
         "CrystallizedConfig",
         "HeadSharpnessReport",
